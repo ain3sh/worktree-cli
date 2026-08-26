@@ -4,12 +4,13 @@
 # This merges all shell files from git-worktree-runner into a single portable script
 #
 # Usage:
-#   .github/scripts/build-standalone.sh [--source-dir <path>] [--output <path>] [--shim-output <path>]
+#   .github/scripts/build-standalone.sh [--source-dir <path>] [--output <path>] [--shim-output <path>] [--version <version>]
 #
 # Options:
 #   --source-dir  Path to git-worktree-runner source (default: clones from GitHub)
 #   --output      Output binary path (default: ./worktree-cli)
 #   --shim-output Output git-gtr compatibility shim path (default: ./git-gtr)
+#   --version     Override the embedded version (default: upstream GTR_VERSION)
 #
 
 set -e
@@ -21,6 +22,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SOURCE_DIR=""
 OUTPUT_FILE="${REPO_ROOT}/worktree-cli"
 SHIM_FILE="${REPO_ROOT}/git-gtr"
+VERSION_OVERRIDE=""
 CLEANUP_SOURCE=0
 
 # Parse arguments
@@ -38,13 +40,18 @@ while [[ $# -gt 0 ]]; do
       SHIM_FILE="$2"
       shift 2
       ;;
+    --version)
+      VERSION_OVERRIDE="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: $0 [--source-dir <path>] [--output <path>] [--shim-output <path>]"
+      echo "Usage: $0 [--source-dir <path>] [--output <path>] [--shim-output <path>] [--version <version>]"
       echo ""
       echo "Options:"
       echo "  --source-dir  Path to git-worktree-runner source (default: clones from GitHub)"
       echo "  --output      Output binary path (default: ./worktree-cli)"
       echo "  --shim-output Output git-gtr compatibility shim path (default: ./git-gtr)"
+      echo "  --version     Override the embedded version (default: upstream GTR_VERSION)"
       exit 0
       ;;
     *)
@@ -80,6 +87,12 @@ fi
 if [ -z "$VERSION" ]; then
   echo "Error: Unable to determine upstream version" >&2
   exit 1
+fi
+
+# Fork releases may carry their own tag (e.g. 2.8.0.1) so `update` version
+# comparisons line up with the release the binary came from.
+if [ -n "$VERSION_OVERRIDE" ]; then
+  VERSION="$VERSION_OVERRIDE"
 fi
 
 echo "Building worktree-cli standalone v${VERSION}..."
@@ -604,12 +617,9 @@ cmd_doctor() {
 }
 CMD_DOCTOR_STANDALONE
 
-# Add the main invocation at the very end
-echo '' >> "$OUTPUT_FILE"
-echo '# Run main' >> "$OUTPUT_FILE"
-echo 'main "$@"' >> "$OUTPUT_FILE"
-
 # Rebrand user-facing command text across embedded command handlers/help.
+# Runs before the fork extensions are appended: they are already branded and
+# reference the literal "git-gtr" release asset name, which must survive.
 python3 - "$OUTPUT_FILE" <<'PY'
 from pathlib import Path
 import sys
@@ -625,6 +635,28 @@ if had_trailing_newline:
     text += "\n"
 path.write_text(text)
 PY
+
+# ============================================================================
+# EMBED FORK EXTENSIONS
+# ============================================================================
+
+EXTENSIONS_FILE="${REPO_ROOT}/extensions/standalone-extras.sh"
+if [ ! -f "$EXTENSIONS_FILE" ]; then
+  echo "Error: missing fork extensions: $EXTENSIONS_FILE" >&2
+  exit 1
+fi
+
+echo "" >> "$OUTPUT_FILE"
+echo "# ============================================================================" >> "$OUTPUT_FILE"
+echo "# FORK EXTENSIONS (extensions/standalone-extras.sh)" >> "$OUTPUT_FILE"
+echo "# ============================================================================" >> "$OUTPUT_FILE"
+echo "" >> "$OUTPUT_FILE"
+tail -n +2 "$EXTENSIONS_FILE" >> "$OUTPUT_FILE"
+
+# Add the main invocation at the very end
+echo '' >> "$OUTPUT_FILE"
+echo '# Run main' >> "$OUTPUT_FILE"
+echo 'main "$@"' >> "$OUTPUT_FILE"
 
 # Make executable
 chmod +x "$OUTPUT_FILE"

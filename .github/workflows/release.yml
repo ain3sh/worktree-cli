@@ -46,11 +46,6 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/coderabbitai/git-worktree-runner.git /tmp/gtr-source
 
-      - name: Build standalone executable
-        run: |
-          chmod +x .github/scripts/build-standalone.sh
-          .github/scripts/build-standalone.sh --source-dir /tmp/gtr-source --output ./worktree-cli --shim-output ./git-gtr
-
       - name: Determine release metadata
         id: meta
         run: |
@@ -79,7 +74,7 @@ jobs:
             VERSION="${UPSTREAM_TAG#v}"
             RELEASE_REASON="upstream-release"
           else
-            VERSION=$(./worktree-cli --version | awk '{print $NF}')
+            VERSION=$(grep -E 'GTR_VERSION=' /tmp/gtr-source/bin/git-gtr /tmp/gtr-source/bin/gtr 2>/dev/null | head -1 | sed -E 's/.*GTR_VERSION="?([^" ]+)"?.*/\1/')
             RELEASE_REASON="manual-default"
           fi
 
@@ -110,6 +105,11 @@ jobs:
           echo "Release tag: $TAG"
           echo "Should release: $SHOULD_RELEASE"
           echo "Reason: $RELEASE_REASON"
+
+      - name: Build standalone executable
+        run: |
+          chmod +x .github/scripts/build-standalone.sh
+          .github/scripts/build-standalone.sh --source-dir /tmp/gtr-source --output ./worktree-cli --shim-output ./git-gtr --version "${{ steps.meta.outputs.version }}"
 
       - name: Test executable
         run: |

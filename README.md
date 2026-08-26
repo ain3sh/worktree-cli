@@ -44,8 +44,9 @@ worktree-cli editor my-feature     # Open in editor
 worktree-cli ai my-feature         # Start AI tool
 worktree-cli rm my-feature         # Clean up when done
 
-# Optional convenience alias
-alias gwk='worktree-cli'
+# Recommended shell integration (enables `gwk cd`, `gwk new --cd`, completions)
+# Add to ~/.zshrc:
+eval "$(worktree-cli init zsh --as gwk)"
 ```
 
 ## Commands
@@ -65,6 +66,18 @@ alias gwk='worktree-cli'
 | `clean` | Remove stale worktrees |
 
 Use `worktree-cli help` for full details and options.
+
+## Fork Extensions
+
+On top of upstream, this build layers in (see `extensions/standalone-extras.sh`):
+
+| Extension | Description |
+|-----------|-------------|
+| `new` | Carries dirty staged/unstaged/untracked changes from the invoking worktree into the new one (auto `--from-current`), then runs the worktree-setup skill's repair + verify (`--no-setup` to skip) |
+| `go <pr-number>` | Resolves an open PR to the worktree for its head branch via `gh` (also powers `gwk cd <pr-number>`) |
+| `break` / `repair` / `verify` / `setup` | Run `~/.agents/skills/worktree-setup/scripts/*.py` in the current worktree |
+| `update [--check\|--force]` | Self-update from this repo's GitHub releases (checksum-verified, atomic install into `~/.local/bin`) |
+| `init zsh` | Appends completion extras for the commands and flags above |
 
 ### Command Examples
 

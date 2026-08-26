@@ -86,7 +86,7 @@ esac
 
 
 # Version
-GTR_VERSION="2.5.0"
+GTR_VERSION="2.11.0"
 
 # ============================================================================
 # EMBEDDED LIBRARIES
@@ -234,7 +234,7 @@ prompt_input() {
   read -r input
 
   if [ -n "$var_name" ]; then
-    eval "$var_name=\"\$input\""
+    printf -v "$var_name" '%s' "$input"
   else
     printf "%s" "$input"
   fi
@@ -281,15 +281,13 @@ _pa_match_flag() {
 
     # Check if $flag matches any alternative in the pattern
     local alt matched=0
-    local IFS_save="$IFS"
-    IFS="|"
+    local IFS="|"
     for alt in $line; do
       if [ "$flag" = "$alt" ]; then
         matched=1
         break
       fi
     done
-    IFS="$IFS_save"
 
     if [ "$matched" = "1" ]; then
       # Derive variable name from the first (canonical) pattern
@@ -388,24 +386,38 @@ require_args() {
 # 5. Environment variables
 # 6. Fallback values
 
+# Resolve the main repo root from the current git context.
+# Works from the main repo root, a subdirectory, or a linked worktree.
+# Returns: absolute path to main repo root or empty on failure
+_resolve_main_repo_root() {
+  local git_common_dir repo_root
+  git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null) || return 1
+
+  [ -n "$git_common_dir" ] || return 1
+
+  case "$git_common_dir" in
+    /*)
+      repo_root="${git_common_dir%/.git}"
+      ;;
+    *)
+      repo_root=$(
+        unset CDPATH
+        cd -P -- "$git_common_dir/.." 2>/dev/null && pwd -P
+      ) || return 1
+      ;;
+  esac
+
+  [ -n "$repo_root" ] || return 1
+  printf "%s" "$repo_root"
+}
+
 # Get the path to .gtrconfig file in main repo root
 # Usage: _gtrconfig_path
 # Returns: path to .gtrconfig or empty if not in a repo
-# Note: Uses --git-common-dir to find main repo even from worktrees
+# Note: Uses _resolve_main_repo_root to find main repo even from worktrees/subdirectories
 _gtrconfig_path() {
-  local git_common_dir repo_root
-  git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null) || return 0
-
-  # git-common-dir returns:
-  # - ".git" when in main repo (relative)
-  # - "/absolute/path/to/repo/.git" when in worktree (absolute)
-  if [ "$git_common_dir" = ".git" ]; then
-    # In main repo - use show-toplevel
-    repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
-  else
-    # In worktree - strip /.git suffix from absolute path
-    repo_root="${git_common_dir%/.git}"
-  fi
+  local repo_root
+  repo_root=$(_resolve_main_repo_root) || return 0
 
   printf "%s/.gtrconfig" "$repo_root"
 }
@@ -471,7 +483,9 @@ _CFG_KEY_MAP=(
   "gtr.ai.default|defaults.ai"
   "gtr.worktrees.dir|worktrees.dir"
   "gtr.worktrees.prefix|worktrees.prefix"
+  "gtr.sparse.inherit|sparse.inherit"
   "gtr.defaultBranch|defaults.branch"
+  "gtr.defaultRemote|defaults.remote"
   "gtr.provider|defaults.provider"
   "gtr.ui.color|ui.color"
 )
@@ -556,9 +570,27 @@ cfg_get_all() {
   esac
 }
 
-# Get a boolean config value
+# Read one config source with Git's native boolean parser.
+# Returns 0 with true/false output, 1 when absent, 2 when present but invalid,
+# and 3 when the installed Git does not recognize a requested config option.
+_cfg_read_bool() {
+  local key="$1" value status
+  shift
+  if value=$(git config "$@" --bool --get "$key" 2>/dev/null); then
+    printf "%s" "$value"
+    return 0
+  else
+    status=$?
+  fi
+  [ "$status" -eq 1 ] && return 1
+  [ "$status" -eq 129 ] && return 3
+  return 2
+}
+
+# Get a boolean config value.
+# Precedence: worktree > local > .gtrconfig > global > system > default.
 # Usage: cfg_bool key [default]
-# Returns: 0 for true, 1 for false
+# Returns: 0 for true, 1 for false.
 # Convert scope name to git config flag
 # Usage: _cfg_scope_flag <scope>
 # Returns: --local, --global, or --system
@@ -765,9 +797,60 @@ cfg_default() {
     value=$(git config --get "$key" 2>/dev/null || true)
   fi
 
-  # 4. Fall back to environment variable (POSIX-compliant indirect reference)
+  # 4. Fall back to environment variable
   if [ -z "$value" ] && [ -n "$env_name" ]; then
-    eval "value=\${${env_name}:-}"
+    value=$(printenv "$env_name" 2>/dev/null) || true
+  fi
+
+  # 5. Use fallback if still empty
+  printf "%s" "${value:-$fallback}"
+}
+
+# Get a default config value while trust-gating the .gtrconfig source.
+# Usage: cfg_default_trusted_file key env_name fallback_value file_key
+# Precedence: local config > trusted .gtrconfig > global/system config > env var > fallback
+cfg_default_trusted_file() {
+  local key="$1"
+  local env_name="$2"
+  local fallback="$3"
+  local file_key="${4:-}"
+  local value file_value config_file
+
+  # Auto-map file_key if not provided and key is a gtr.* key
+  if [ -z "$file_key" ] && [[ "$key" == gtr.* ]]; then
+    file_key=$(cfg_map_to_file_key "$key")
+  fi
+
+  # 1. Try local git config first (highest priority)
+  value=$(git config --local --get "$key" 2>/dev/null || true)
+
+  # 2. Try .gtrconfig file only if its trusted command definitions are approved
+  if [ -z "$value" ] && [ -n "$file_key" ]; then
+    config_file=$(_gtrconfig_path)
+    if [ -n "$config_file" ] && [ -f "$config_file" ]; then
+      file_value=$(git config -f "$config_file" --get "$file_key" 2>/dev/null || true)
+      if [ -n "$file_value" ]; then
+        if _hooks_are_trusted "$config_file"; then
+          value="$file_value"
+        else
+          log_warn "Untrusted .gtrconfig $file_key skipped — run: worktree-cli trust"
+        fi
+      fi
+    fi
+  fi
+
+  # 3. Try global/system git config
+  if [ -z "$value" ]; then
+    value=$(git config --global --get "$key" 2>/dev/null || true)
+  fi
+
+  if [ -z "$value" ]; then
+    value=$(git config --system --get "$key" 2>/dev/null || true)
+  fi
+
+  # 4. Fall back to environment variable
+  if [ -z "$value" ] && [ -n "$env_name" ]; then
+    value=$(printenv "$env_name" 2>/dev/null) || true
   fi
 
   # 5. Use fallback if still empty
@@ -874,24 +957,8 @@ declare _ctx_is_main _ctx_worktree_path _ctx_branch
 # Returns: absolute path to main repo root
 # Exit code: 0 on success, 1 if not in a git repo
 discover_repo_root() {
-  local root git_common_dir
-  git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null)
-
-  if [ -z "$git_common_dir" ]; then
-    log_error "Not in a git repository"
-    return 1
-  fi
-
-  # --git-common-dir returns:
-  #   ".git" (relative) when in the main repo
-  #   "/absolute/path/to/repo/.git" when in a worktree
-  if [ "$git_common_dir" = ".git" ]; then
-    root=$(git rev-parse --show-toplevel 2>/dev/null)
-  else
-    root="${git_common_dir%/.git}"
-  fi
-
-  if [ -z "$root" ]; then
+  local root
+  if ! root=$(_resolve_main_repo_root); then
     log_error "Not in a git repository"
     return 1
   fi
@@ -990,10 +1057,17 @@ resolve_base_dir() {
   printf "%s" "$base_dir"
 }
 
+# Resolve the default remote name
+# Usage: resolve_default_remote
+resolve_default_remote() {
+  cfg_default "gtr.defaultRemote" "GTR_DEFAULT_REMOTE" "origin"
+}
+
 # Resolve the default branch name
-# Usage: resolve_default_branch [repo_root]
+# Usage: resolve_default_branch [repo_root] [remote]
 resolve_default_branch() {
   local repo_root="${1:-$(pwd)}"
+  local remote="${2:-$(resolve_default_remote)}"
   local default_branch
   local configured_branch
 
@@ -1005,8 +1079,9 @@ resolve_default_branch() {
     return 0
   fi
 
-  # Auto-detect from origin/HEAD
-  default_branch=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')
+  # Auto-detect from the selected remote's HEAD
+  default_branch=$(git symbolic-ref --quiet "refs/remotes/$remote/HEAD" 2>/dev/null || true)
+  default_branch="${default_branch#refs/remotes/"$remote"/}"
 
   if [ -n "$default_branch" ]; then
     printf "%s" "$default_branch"
@@ -1014,9 +1089,9 @@ resolve_default_branch() {
   fi
 
   # Fallback: try common branch names
-  if git show-ref --verify --quiet "refs/remotes/origin/main"; then
+  if git show-ref --verify --quiet "refs/remotes/$remote/main"; then
     printf "main"
-  elif git show-ref --verify --quiet "refs/remotes/origin/master"; then
+  elif git show-ref --verify --quiet "refs/remotes/$remote/master"; then
     printf "master"
   else
     # Last resort: just use 'main'
@@ -1057,50 +1132,159 @@ current_branch() {
   printf "%s" "$branch"
 }
 
+_worktree_record_status() {
+  local detached="$1" locked="$2" prunable="$3"
+
+  if [ "$locked" -eq 1 ]; then
+    printf "locked"
+  elif [ "$prunable" -eq 1 ]; then
+    printf "prunable"
+  elif [ "$detached" -eq 1 ]; then
+    printf "detached"
+  else
+    printf "ok"
+  fi
+}
+
+_emit_worktree_record() {
+  local repo_root="$1"
+  local wt_path="$2"
+  local wt_branch="$3"
+  local wt_detached="$4"
+  local wt_locked="$5"
+  local wt_prunable="$6"
+
+  [ -z "$wt_path" ] && return 0
+
+  local is_main=0 branch="$wt_branch" status wt_path_canonical
+  wt_path_canonical=$(canonicalize_path "$wt_path" || printf "%s" "$wt_path")
+  if [ "$wt_path" = "$repo_root" ] || [ "$wt_path_canonical" = "$repo_root" ]; then
+    is_main=1
+  fi
+  [ -z "$branch" ] && branch="(detached)"
+  status=$(_worktree_record_status "$wt_detached" "$wt_locked" "$wt_prunable")
+
+  printf "is_main %s\n" "$is_main"
+  printf "path %s\n" "$(_tsv_escape_field "$wt_path")"
+  printf "branch %s\n" "$(_tsv_escape_field "$branch")"
+  printf "status %s\n\n" "$status"
+}
+
+_parse_worktree_records() {
+  local repo_root_canonical="$1"
+  local delimiter="$2"
+  local wt_path="" wt_branch="" wt_detached=0 wt_locked=0 wt_prunable=0
+  local field
+
+  while IFS= read -r -d "$delimiter" field; do
+    case "$field" in
+      "")
+        _emit_worktree_record "$repo_root_canonical" "$wt_path" "$wt_branch" "$wt_detached" "$wt_locked" "$wt_prunable"
+        wt_path=""
+        wt_branch=""
+        wt_detached=0
+        wt_locked=0
+        wt_prunable=0
+        ;;
+      "worktree "*)
+        if [ -n "$wt_path" ]; then
+          _emit_worktree_record "$repo_root_canonical" "$wt_path" "$wt_branch" "$wt_detached" "$wt_locked" "$wt_prunable"
+          wt_branch=""
+          wt_detached=0
+          wt_locked=0
+          wt_prunable=0
+        fi
+        wt_path="${field#worktree }"
+        ;;
+      "branch refs/heads/"*)
+        wt_branch="${field#branch refs/heads/}"
+        ;;
+      "branch "*)
+        wt_branch="${field#branch }"
+        ;;
+      detached)
+        wt_detached=1
+        ;;
+      locked*)
+        wt_locked=1
+        ;;
+      prunable*)
+        wt_prunable=1
+        ;;
+    esac
+  done
+
+  _emit_worktree_record "$repo_root_canonical" "$wt_path" "$wt_branch" "$wt_detached" "$wt_locked" "$wt_prunable"
+}
+
+# List registered git worktrees for a repository.
+# Usage: list_worktree_records repo_root
+# Output: blank-line-delimited records with is_main/path/branch/status fields
+list_worktree_records() {
+  local repo_root="$1"
+  local repo_root_canonical
+  repo_root_canonical=$(canonicalize_path "$repo_root" || printf "%s" "$repo_root")
+
+  if git -C "$repo_root" worktree list --porcelain -z >/dev/null 2>&1; then
+    _parse_worktree_records "$repo_root_canonical" "" < <(git -C "$repo_root" worktree list --porcelain -z 2>/dev/null)
+  else
+    _parse_worktree_records "$repo_root_canonical" $'\n' < <(git -C "$repo_root" worktree list --porcelain 2>/dev/null)
+  fi
+}
+
 # Get the status of a worktree from git
 # Usage: worktree_status worktree_path
 # Returns: status (ok, detached, locked, prunable, or missing)
 worktree_status() {
   local target_path="$1"
-  local porcelain_output
-  local in_section=0
+  local target_path_canonical
+  target_path_canonical=$(canonicalize_path "$target_path" || printf "%s" "$target_path")
+
   local status="ok"
   local found=0
+  local repo_root
+  repo_root=$(_resolve_main_repo_root) || return 1
 
-  # Parse git worktree list --porcelain line by line
-  porcelain_output=$(git worktree list --porcelain 2>/dev/null)
-
+  local is_main="" path="" branch="" record_status="" line path_canonical
   while IFS= read -r line; do
-    # Check if this is the start of our target worktree
-    if [ "$line" = "worktree $target_path" ]; then
-      in_section=1
-      found=1
-      continue
-    fi
-
-    # If we're in the target section, check for status lines
-    if [ "$in_section" -eq 1 ]; then
-      # Empty line marks end of section
-      if [ -z "$line" ]; then
-        break
-      fi
-
-      # Check for status indicators (priority: locked > prunable > detached)
-      case "$line" in
-        locked*)
-          status="locked"
-          ;;
-        prunable*)
-          [ "$status" = "ok" ] && status="prunable"
-          ;;
-        detached)
-          [ "$status" = "ok" ] && status="detached"
-          ;;
-      esac
-    fi
+    case "$line" in
+      "")
+        [ -z "$path" ] && continue
+        path_canonical=$(canonicalize_path "$path" || printf "%s" "$path")
+        if [ "$path" = "$target_path" ] || [ "$path_canonical" = "$target_path_canonical" ]; then
+          found=1
+          status="$record_status"
+          break
+        fi
+        is_main=""
+        path=""
+        branch=""
+        record_status=""
+        ;;
+      "is_main "*)
+        is_main="${line#is_main }"
+        ;;
+      "path "*)
+        path=$(_tsv_unescape_field "${line#path }")
+        ;;
+      "branch "*)
+        branch=$(_tsv_unescape_field "${line#branch }")
+        ;;
+      "status "*)
+        record_status="${line#status }"
+        ;;
+    esac
   done <<EOF
-$porcelain_output
+$(list_worktree_records "$repo_root")
 EOF
+
+  if [ "$found" -eq 0 ] && [ -n "$path" ]; then
+    path_canonical=$(canonicalize_path "$path" || printf "%s" "$path")
+    if [ "$path" = "$target_path" ] || [ "$path_canonical" = "$target_path_canonical" ]; then
+      found=1
+      status="$record_status"
+    fi
+  fi
 
   # If worktree not found in git's list
   if [ "$found" -eq 0 ]; then
@@ -1110,9 +1294,59 @@ EOF
   printf "%s" "$status"
 }
 
+_tsv_escape_field() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//$'\t'/$'\\t'}
+  value=${value//$'\n'/$'\\n'}
+  printf "%s" "$value"
+}
+
+_tsv_unescape_field() {
+  local value="$1" out="" char next
+
+  while [ -n "$value" ]; do
+    char="${value:0:1}"
+    value="${value:1}"
+
+    if [ "$char" = "\\" ]; then
+      if [ -z "$value" ]; then
+        out="${out}\\"
+        break
+      fi
+
+      next="${value:0:1}"
+      value="${value:1}"
+      case "$next" in
+        t)
+          out="${out}"$'\t'
+          ;;
+        n)
+          out="${out}"$'\n'
+          ;;
+        "\\")
+          out="${out}\\"
+          ;;
+        *)
+          out="${out}\\${next}"
+          ;;
+      esac
+    else
+      out="${out}${char}"
+    fi
+  done
+
+  printf "%s" "$out"
+}
+
+_print_resolved_target() {
+  local is_main="$1" path="$2" branch="$3"
+  printf "%s\t%s\t%s\n" "$is_main" "$(_tsv_escape_field "$path")" "$(_tsv_escape_field "$branch")"
+}
+
 # Resolve a worktree target from branch name or special ID '1' for main repo
 # Usage: resolve_target identifier repo_root base_dir prefix
-# Returns: tab-separated "is_main\tpath\tbranch" on success (is_main: 1 for main repo, 0 for worktrees)
+# Returns: tab-separated "is_main\tpath\tbranch" with escaped fields on success (is_main: 1 for main repo, 0 for worktrees)
 # Exit code: 0 on success, 1 if not found
 resolve_target() {
   local identifier="$1"
@@ -1125,7 +1359,7 @@ resolve_target() {
   if [ "$identifier" = "1" ]; then
     path="$repo_root"
     branch=$(get_current_branch "$repo_root")
-    printf "1\t%s\t%s\n" "$path" "$branch"
+    _print_resolved_target "1" "$path" "$branch"
     return 0
   fi
 
@@ -1133,7 +1367,7 @@ resolve_target() {
   # First check if it's the current branch in repo root (if not ID 1)
   branch=$(get_current_branch "$repo_root")
   if [ "$branch" = "$identifier" ]; then
-    printf "1\t%s\t%s\n" "$repo_root" "$identifier"
+    _print_resolved_target "1" "$repo_root" "$identifier"
     return 0
   fi
 
@@ -1142,7 +1376,7 @@ resolve_target() {
   path="$base_dir/${prefix}${sanitized_name}"
   if [ -d "$path" ]; then
     branch=$(current_branch "$path")
-    printf "0\t%s\t%s\n" "$path" "$branch"
+    _print_resolved_target "0" "$path" "$branch"
     return 0
   fi
 
@@ -1152,29 +1386,43 @@ resolve_target() {
       [ -d "$dir" ] || continue
       branch=$(current_branch "$dir")
       if [ "$branch" = "$identifier" ]; then
-        printf "0\t%s\t%s\n" "$dir" "$branch"
+        _print_resolved_target "0" "$dir" "$branch"
         return 0
       fi
     done
   fi
 
   # Last resort: ask git for all worktrees (catches non-gtr-managed worktrees)
-  local wt_path wt_branch
+  local is_main="" wt_path="" wt_branch="" line
   while IFS= read -r line; do
     case "$line" in
-      "worktree "*)  wt_path="${line#worktree }" ;;
-      "branch "*)
-        wt_branch="${line#branch refs/heads/}"
+      "")
         if [ "$wt_branch" = "$identifier" ]; then
-          local is_main=0
-          [ "$wt_path" = "$repo_root" ] && is_main=1
-          printf "%s\t%s\t%s\n" "$is_main" "$wt_path" "$wt_branch"
+          _print_resolved_target "$is_main" "$wt_path" "$wt_branch"
           return 0
         fi
+        is_main=""
+        wt_path=""
+        wt_branch=""
         ;;
-      "")  wt_path="" ; wt_branch="" ;;
+      "is_main "*)
+        is_main="${line#is_main }"
+        ;;
+      "path "*)
+        wt_path=$(_tsv_unescape_field "${line#path }")
+        ;;
+      "branch "*)
+        wt_branch=$(_tsv_unescape_field "${line#branch }")
+        ;;
     esac
-  done < <(git -C "$repo_root" worktree list --porcelain 2>/dev/null)
+  done <<EOF
+$(list_worktree_records "$repo_root")
+EOF
+
+  if [ "$wt_branch" = "$identifier" ]; then
+    _print_resolved_target "$is_main" "$wt_path" "$wt_branch"
+    return 0
+  fi
 
   log_error "Worktree not found for branch: $identifier"
   return 1
@@ -1184,9 +1432,11 @@ resolve_target() {
 # Sets: _ctx_is_main, _ctx_worktree_path, _ctx_branch
 # Usage: unpack_target "$target_string"
 unpack_target() {
+  local escaped_path escaped_branch
   local IFS=$'\t'
-  # shellcheck disable=SC2162
-  read _ctx_is_main _ctx_worktree_path _ctx_branch <<< "$1"
+  read -r _ctx_is_main escaped_path escaped_branch <<< "$1"
+  _ctx_worktree_path=$(_tsv_unescape_field "$escaped_path")
+  _ctx_branch=$(_tsv_unescape_field "$escaped_branch")
 }
 
 # Resolve an identifier to a worktree and set _ctx_* variables in one step
@@ -1199,21 +1449,23 @@ resolve_worktree() {
 }
 
 # Try to create a worktree, handling the common log/add/report pattern.
-# Usage: _try_worktree_add <path> <step_msg> <ok_msg> [git_worktree_add_args...]
+# Usage: _try_worktree_add <path> <step_msg> <ok_msg> <add_source> [git_worktree_add_args...]
 # Prints worktree path on success; returns 1 on failure (caller handles error).
 # Note: step_msg may be empty to skip the log_step call.
 _try_worktree_add() {
-  local wt_path="$1" step_msg="$2" ok_msg="$3"
-  shift 3
+  local wt_path="$1" step_msg="$2" ok_msg="$3" add_source="$4"
+  shift 4
 
   [ -n "$step_msg" ] && log_step "$step_msg"
 
-  if git worktree add "$wt_path" "$@" >&2; then
-    log_info "$ok_msg"
-    printf "%s" "$wt_path"
-    return 0
+  if [ -n "$add_source" ]; then
+    git -C "$add_source" worktree add "$wt_path" "$@" >&2 || return 1
+  else
+    git worktree add "$wt_path" "$@" >&2 || return 1
   fi
-  return 1
+  log_info "$ok_msg"
+  printf "%s" "$wt_path"
+  return 0
 }
 
 # Build and validate folder name from branch/custom/override.
@@ -1226,7 +1478,13 @@ _resolve_folder_name() {
   if [ -n "$folder_override" ]; then
     sanitized_name=$(sanitize_branch_name "$folder_override")
   elif [ -n "$custom_name" ]; then
-    sanitized_name="$(sanitize_branch_name "$branch_name")-${custom_name}"
+    local sanitized_custom
+    sanitized_custom=$(sanitize_branch_name "$custom_name")
+    if [ -z "$sanitized_custom" ] || [ "$sanitized_custom" = "." ] || [ "$sanitized_custom" = ".." ]; then
+      log_error "Invalid --name value: $custom_name"
+      return 1
+    fi
+    sanitized_name="$(sanitize_branch_name "$branch_name")-${sanitized_custom}"
   else
     sanitized_name=$(sanitize_branch_name "$branch_name")
   fi
@@ -1245,43 +1503,263 @@ _resolve_folder_name() {
 
 # Check if a branch exists on remote and/or locally.
 # Sets globals: _wt_remote_exists, _wt_local_exists (0 or 1)
-# Usage: _check_branch_refs <branch_name>
+# Usage: _check_branch_refs <branch_name> [remote]
 declare _wt_remote_exists _wt_local_exists
 _check_branch_refs() {
+  local branch_name="$1" remote="${2:-$(resolve_default_remote)}"
+
   _wt_remote_exists=0
   _wt_local_exists=0
-  git show-ref --verify --quiet "refs/remotes/origin/$1" && _wt_remote_exists=1
-  git show-ref --verify --quiet "refs/heads/$1" && _wt_local_exists=1
+  git show-ref --verify --quiet "refs/remotes/$remote/$branch_name" && _wt_remote_exists=1
+  git show-ref --verify --quiet "refs/heads/$branch_name" && _wt_local_exists=1
   return 0
 }
 
 # Auto-track: create local tracking branch from remote if needed, then add worktree.
-# Usage: _worktree_add_tracked <worktree_path> <branch_name> [force_args...]
+# Usage: _worktree_add_tracked <worktree_path> <branch_name> <remote> <add_source> [force_args...]
 # shellcheck disable=SC2317  # Called indirectly from create_worktree
 _worktree_add_tracked() {
-  local wt_path="$1" branch_name="$2"
-  shift 2
+  local wt_path="$1" branch_name="$2" remote="${3:-$(resolve_default_remote)}" add_source="${4:-}"
+  shift 4
 
-  log_step "Branch '$branch_name' exists on remote"
-  if git branch --track "$branch_name" "origin/$branch_name" >/dev/null 2>&1; then
-    log_info "Created local branch tracking origin/$branch_name"
+  log_step "Branch '$branch_name' exists on $remote"
+  if git branch --track "$branch_name" "$remote/$branch_name" >/dev/null 2>&1; then
+    log_info "Created local branch tracking $remote/$branch_name"
   fi
   _try_worktree_add "$wt_path" "" \
-    "Worktree created tracking origin/$branch_name" \
+    "Worktree created tracking $remote/$branch_name" \
+    "$add_source" \
     "$@" "$branch_name"
 }
 
+# Normalize a remote-tracking ref only when its prefix names a configured remote.
+# Usage: _remote_branch_for_ref <ref> [repo_root]
+# Prints: local branch portion for a configured remote ref, empty otherwise.
+_remote_branch_for_ref() {
+  local ref="$1" repo_root="${2:-}" remote default_remote matched_remote=""
+  [ -n "$repo_root" ] || repo_root=$(_resolve_main_repo_root) || return 0
+  case "$ref" in
+    refs/remotes/*) ref="${ref#refs/remotes/}" ;;
+    remotes/*) ref="${ref#remotes/}" ;;
+  esac
+
+  # The configured/default remote remains meaningful before the first fetch,
+  # when it may not yet appear in `git remote` (common in isolated tests too).
+  default_remote=$(resolve_default_remote)
+  case "$ref" in
+    "$default_remote/"*) matched_remote="$default_remote" ;;
+  esac
+
+  while IFS= read -r remote; do
+    case "$ref" in
+      "$remote/"*)
+        if [ -z "$matched_remote" ] || [ "${#remote}" -gt "${#matched_remote}" ]; then
+          matched_remote="$remote"
+        fi
+        ;;
+    esac
+  done < <(git -C "$repo_root" remote 2>/dev/null || true)
+  [ -n "$matched_remote" ] && printf "%s" "${ref#"$matched_remote/"}"
+  return 0
+}
+
+# Find the worktree that has a given local or remote-tracking ref checked out.
+# Exact local branch names always win; remote prefixes are stripped only when
+# they match a configured remote.
+# Usage: _worktree_path_for_ref <ref>
+# Prints: worktree path on match, empty otherwise.
+_worktree_path_for_ref() {
+  local ref="$1" repo_root current_path records resolved_ref branch_candidate
+  [ -n "$ref" ] || return 0
+  repo_root=$(_resolve_main_repo_root) || return 0
+  current_path=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  [ -n "$current_path" ] && current_path=$(canonicalize_path "$current_path" || printf "%s" "$current_path")
+
+  # Let Git apply its own revision precedence and namespace shorthand rules.
+  # Tags and other non-branch refs deliberately have no owning worktree.
+  resolved_ref=$(git -C "$repo_root" rev-parse --verify --symbolic-full-name "$ref" 2>/dev/null || true)
+  case "$resolved_ref" in
+    refs/heads/*)
+      branch_candidate="${resolved_ref#refs/heads/}"
+      ;;
+    refs/remotes/*)
+      branch_candidate=$(_remote_branch_for_ref "$resolved_ref" "$repo_root")
+      ;;
+    refs/*)
+      return 0
+      ;;
+    "")
+      # A commit-ish that resolves without a symbolic ref (for example a tag
+      # collision, SHA, or revision expression) has no unique owning worktree.
+      if git -C "$repo_root" rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
+        return 0
+      fi
+      # Preserve configured-remote matching before the first fetch, when the
+      # remote-tracking ref does not exist yet.
+      branch_candidate=$(_remote_branch_for_ref "$ref" "$repo_root")
+      ;;
+  esac
+  [ -n "$branch_candidate" ] || return 0
+  records=$(list_worktree_records "$repo_root")
+
+  local path="" branch="" line
+  local matched_path="" matched_current="" matched_count=0
+  while IFS= read -r line; do
+    case "$line" in
+      "")
+        if [ -n "$path" ] && [ "$branch" = "$branch_candidate" ]; then
+          matched_count=$((matched_count + 1))
+          [ -z "$matched_path" ] && matched_path="$path"
+          [ -n "$current_path" ] && [ "$path" = "$current_path" ] && matched_current="$path"
+        fi
+        path=""
+        branch=""
+        ;;
+      "path "*) path=$(_tsv_unescape_field "${line#path }") ;;
+      "branch "*) branch=$(_tsv_unescape_field "${line#branch }") ;;
+    esac
+  done <<EOF
+$records
+
+EOF
+
+  if [ -n "$matched_current" ]; then
+    printf "%s" "$matched_current"
+  elif [ "$matched_count" -eq 1 ]; then
+    printf "%s" "$matched_path"
+  elif [ "$matched_count" -gt 1 ]; then
+    log_warn "Multiple worktrees use branch '$branch_candidate'; sparse-checkout source is ambiguous"
+    return 2
+  fi
+  return 0
+}
+
+# Test whether sparse-checkout is configured, even if its pattern file is bad.
+# Usage: _worktree_sparse_enabled <worktree_path>
+_worktree_sparse_enabled() {
+  local wt="$1"
+  [ -n "$wt" ] || return 1
+  local enabled
+  enabled=$(git -C "$wt" config --bool core.sparseCheckout 2>/dev/null || true)
+  [ "$enabled" = "true" ]
+}
+
+# Test whether a worktree has usable sparse-checkout settings.
+# Usage: _worktree_is_sparse <worktree_path>
+_worktree_is_sparse() {
+  local wt="$1"
+  _worktree_sparse_enabled "$wt" || return 1
+
+  (
+    cd "$wt" || exit 1
+    local pattern_file
+    pattern_file=$(git rev-parse --git-path info/sparse-checkout 2>/dev/null) || exit 1
+    [ -r "$pattern_file" ] || exit 1
+    git sparse-checkout list >/dev/null 2>&1
+  )
+}
+
+# Resolve which worktree's sparse-checkout config a new worktree should inherit.
+# Prefers the worktree holding from_ref, falling back to the current worktree.
+# Only prints a path if the chosen worktree actually has sparse-checkout enabled;
+# a matching but non-sparse worktree does not short-circuit the fallback.
+# Usage: _resolve_sparse_source <from_ref>
+# Prints: source worktree path if sparse-enabled, empty otherwise.
+_resolve_sparse_source() {
+  local from_ref="$1"
+  local src status current
+
+  # Prefer the worktree holding from_ref, but only if it is sparse-enabled.
+  if src=$(_worktree_path_for_ref "$from_ref"); then
+    :
+  else
+    status=$?
+    [ "$status" -eq 2 ] && return 0
+  fi
+  if [ -n "$src" ] && _worktree_is_sparse "$src"; then
+    printf "%s" "$src"
+    return 0
+  fi
+  if [ -n "$src" ] && _worktree_sparse_enabled "$src"; then
+    log_warn "Sparse-checkout settings in $src are incomplete; falling back to a full checkout"
+    return 0
+  fi
+
+  # Otherwise fall back to the current/top-level worktree if it is sparse.
+  current=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  if [ -n "$current" ] && _worktree_is_sparse "$current"; then
+    printf "%s" "$current"
+    return 0
+  fi
+  if [ -n "$current" ] && [ "$current" != "$src" ] && _worktree_sparse_enabled "$current"; then
+    log_warn "Sparse-checkout settings in $current are incomplete; falling back to a full checkout"
+  fi
+
+  return 0
+}
+
+# Compare the running Git's major/minor version.
+# Usage: _git_version_at_least <major> <minor>
+_git_version_at_least() {
+  local required_major="$1" required_minor="$2"
+  local version major minor
+  version=$(git --version 2>/dev/null) || return 1
+  version="${version#git version }"
+  version="${version%% *}"
+  major="${version%%.*}"
+  minor="${version#*.}"
+  minor="${minor%%.*}"
+  [ -n "$major" ] || return 1
+  case "$major$minor" in
+    *[!0-9]* | "") return 1 ;;
+  esac
+  [ "$major" -gt "$required_major" ] && return 0
+  [ "$major" -eq "$required_major" ] && [ "$minor" -ge "$required_minor" ] && return 0
+  return 1
+}
+
+# Git 2.36+ natively copies sparse patterns and worktree config on worktree add.
+_git_supports_sparse_inheritance() {
+  _git_version_at_least 2 36
+}
+
+# Ensure a worktree is fully populated. When populate is 1, checkout is forced
+# because the worktree may have been created with --no-checkout.
+# Usage: _ensure_full_checkout <worktree> [populate]
+_ensure_full_checkout() {
+  local wt="$1" populate="${2:-0}"
+
+  if _worktree_sparse_enabled "$wt"; then
+    if ! git -C "$wt" sparse-checkout disable >/dev/null 2>&1; then
+      log_warn "Could not disable sparse-checkout in $wt"
+      return 1
+    fi
+    populate=1
+  fi
+
+  if [ "$populate" -eq 1 ] && ! git -C "$wt" checkout >/dev/null 2>&1; then
+    log_warn "Could not populate full checkout in $wt"
+    return 1
+  fi
+  return 0
+}
+
 # Create a new git worktree
-# Usage: create_worktree base_dir prefix branch_name from_ref track_mode [skip_fetch] [force] [custom_name] [folder_override]
+# Usage: create_worktree base_dir prefix branch_name from_ref track_mode [skip_fetch] [force] [custom_name] [folder_override] [remote] [no_checkout] [add_source]
 # track_mode: auto, remote, local, or none
 # skip_fetch: 0 (default, fetch) or 1 (skip)
 # force: 0 (default, check branch) or 1 (allow same branch in multiple worktrees)
 # custom_name: optional custom name suffix (e.g., "backend" creates "feature-auth-backend")
 # folder_override: optional complete folder name override (replaces default naming)
+# no_checkout: 0 (default) or 1 (pass --no-checkout, e.g. for deferred sparse-checkout)
+# add_source: worktree path whose context should be used only for `git worktree add`
 create_worktree() {
   local base_dir="$1" prefix="$2" branch_name="$3" from_ref="$4"
   local track_mode="${5:-auto}" skip_fetch="${6:-0}" force="${7:-0}"
   local custom_name="${8:-}" folder_override="${9:-}"
+  local remote="${10:-$(resolve_default_remote)}"
+  local no_checkout="${11:-0}"
+  local add_source="${12:-}"
 
   local sanitized_name
   sanitized_name=$(_resolve_folder_name "$branch_name" "$custom_name" "$folder_override") || return 1
@@ -1289,6 +1767,7 @@ create_worktree() {
   local worktree_path="$base_dir/${prefix}${sanitized_name}"
   local force_args=()
   [ "$force" -eq 1 ] && force_args=(--force)
+  [ "$no_checkout" -eq 1 ] && force_args+=(--no-checkout)
 
   if [ -d "$worktree_path" ]; then
     log_error "Worktree $sanitized_name already exists at $worktree_path"
@@ -1299,31 +1778,33 @@ create_worktree() {
 
   if [ "$skip_fetch" -eq 0 ]; then
     log_step "Fetching remote branches..."
-    git fetch origin 2>/dev/null || log_warn "Could not fetch from origin"
+    git fetch "$remote" 2>/dev/null || log_warn "Could not fetch from $remote"
   fi
 
-  _check_branch_refs "$branch_name"
+  _check_branch_refs "$branch_name" "$remote"
 
   # Resolve from_ref to a commit SHA to prevent git's guess-remote logic
   # from overriding the -b flag when from_ref matches a remote branch name.
-  # Try the ref as-is first, then with origin/ prefix for remote-only refs.
+  # Try the ref as-is first, then with the selected remote prefix for remote-only refs.
   local resolved_ref
   resolved_ref=$(git rev-parse --verify "${from_ref}^{commit}" 2>/dev/null) \
-    || resolved_ref=$(git rev-parse --verify "origin/${from_ref}^{commit}" 2>/dev/null) \
+    || resolved_ref=$(git rev-parse --verify "$remote/${from_ref}^{commit}" 2>/dev/null) \
     || resolved_ref="$from_ref"
 
   case "$track_mode" in
     remote)
       if [ "$_wt_remote_exists" -eq 1 ]; then
         _try_worktree_add "$worktree_path" \
-          "Creating worktree from remote branch origin/$branch_name" \
-          "Worktree created tracking origin/$branch_name" \
-          "${force_args[@]}" -b "$branch_name" "origin/$branch_name" && return 0
+          "Creating worktree from remote branch $remote/$branch_name" \
+          "Worktree created tracking $remote/$branch_name" \
+          "$add_source" \
+          "${force_args[@]}" -b "$branch_name" "$remote/$branch_name" && return 0
         _try_worktree_add "$worktree_path" "" \
-          "Worktree created tracking origin/$branch_name" \
+          "Worktree created tracking $remote/$branch_name" \
+          "$add_source" \
           "${force_args[@]}" "$branch_name" && return 0
       fi
-      log_error "Remote branch origin/$branch_name does not exist"
+      log_error "Remote branch $remote/$branch_name does not exist"
       return 1
       ;;
 
@@ -1332,6 +1813,7 @@ create_worktree() {
         _try_worktree_add "$worktree_path" \
           "Creating worktree from local branch $branch_name" \
           "Worktree created with local branch $branch_name" \
+          "$add_source" \
           "${force_args[@]}" "$branch_name" && return 0
       fi
       log_error "Local branch $branch_name does not exist"
@@ -1342,6 +1824,7 @@ create_worktree() {
       _try_worktree_add "$worktree_path" \
         "Creating new branch $branch_name from $from_ref" \
         "Worktree created with new branch $branch_name" \
+        "$add_source" \
         "${force_args[@]}" -b "$branch_name" "$resolved_ref" && return 0
       log_error "Failed to create worktree with new branch"
       return 1
@@ -1349,16 +1832,18 @@ create_worktree() {
 
     auto|*)
       if [ "$_wt_remote_exists" -eq 1 ] && [ "$_wt_local_exists" -eq 0 ]; then
-        _worktree_add_tracked "$worktree_path" "$branch_name" "${force_args[@]}" && return 0
+        _worktree_add_tracked "$worktree_path" "$branch_name" "$remote" "$add_source" "${force_args[@]}" && return 0
       elif [ "$_wt_local_exists" -eq 1 ]; then
         _try_worktree_add "$worktree_path" \
           "Using existing local branch $branch_name" \
           "Worktree created with local branch $branch_name" \
+          "$add_source" \
           "${force_args[@]}" "$branch_name" && return 0
       else
         _try_worktree_add "$worktree_path" \
           "Creating new branch $branch_name from $from_ref" \
           "Worktree created with new branch $branch_name" \
+          "$add_source" \
           "${force_args[@]}" -b "$branch_name" "$resolved_ref" && return 0
       fi
       ;;
@@ -1408,20 +1893,52 @@ resolve_repo_context() {
 }
 
 # List all worktree branch names (excluding main repo)
-# Usage: list_worktree_branches base_dir prefix
+# Usage: list_worktree_branches base_dir prefix [repo_root]
 # Returns: newline-separated list of branch names
 list_worktree_branches() {
   local base_dir="$1"
   local prefix="$2"
+  local repo_root="${3:-}"
+  if [ -z "$repo_root" ]; then
+    repo_root=$(_resolve_main_repo_root) || return 0
+  fi
 
-  [ ! -d "$base_dir" ] && return 0
+  # base_dir and prefix are kept for the public helper contract. Worktree
+  # discovery itself comes from Git's registry so nested registered worktrees
+  # are included and arbitrary parent directories are ignored.
+  : "$base_dir" "$prefix"
 
-  for dir in "$base_dir/${prefix}"*; do
-    [ -d "$dir" ] || continue
-    local branch
-    branch=$(current_branch "$dir")
-    [ -n "$branch" ] && echo "$branch"
-  done
+  local records
+  records=$(list_worktree_records "$repo_root")
+
+  local is_main="" path="" branch="" line
+  while IFS= read -r line; do
+    case "$line" in
+      "")
+        if [ "$is_main" != "1" ] && [ -n "$branch" ] && [ "$branch" != "(detached)" ]; then
+          printf "%s\n" "$branch"
+        fi
+        is_main=""
+        path=""
+        branch=""
+        ;;
+      "is_main "*)
+        is_main="${line#is_main }"
+        ;;
+      "path "*)
+        path=$(_tsv_unescape_field "${line#path }")
+        ;;
+      "branch "*)
+        branch=$(_tsv_unescape_field "${line#branch }")
+        ;;
+    esac
+  done <<EOF
+$records
+EOF
+
+  if [ "$is_main" != "1" ] && [ -n "$branch" ] && [ "$branch" != "(detached)" ]; then
+    printf "%s\n" "$branch"
+  fi
 }
 
 # --- lib/copy.sh ---
@@ -1685,6 +2202,54 @@ EOF
   return 0
 }
 
+# Return the portion of an exclude pattern that is relative to a copied directory.
+# Supports nested include paths and glob prefixes like "vendor/*/cache" or "*/.cache".
+# Usage: _directory_exclude_suffix <dir_path> <exclude_pattern>
+_directory_exclude_suffix() {
+  local dir_path="$1" exclude_pattern="$2"
+
+  case "$exclude_pattern" in
+    */*) ;;
+    *) return 1 ;;
+  esac
+
+  case "$exclude_pattern" in
+    .git|*/.git|.git/*|*/.git/*) return 1 ;;
+  esac
+
+  local prefix suffix matched_suffix
+  prefix="${exclude_pattern%%/*}"
+  suffix="${exclude_pattern#*/}"
+  matched_suffix=""
+
+  while :; do
+    [ -z "$suffix" ] && break
+
+    # Intentional glob pattern matching for directory prefix
+    # shellcheck disable=SC2254
+    case "$dir_path" in
+      $prefix)
+        matched_suffix="$suffix"
+        ;;
+    esac
+
+    case "$suffix" in
+      */*)
+        prefix="$prefix/${suffix%%/*}"
+        suffix="${suffix#*/}"
+        ;;
+      *) break ;;
+    esac
+  done
+
+  if [ -n "$matched_suffix" ]; then
+    printf '%s\n' "$matched_suffix"
+    return 0
+  fi
+
+  return 1
+}
+
 # Remove excluded subdirectories from a copied directory.
 # Supports patterns like "node_modules/.cache", "*/.cache", "node_modules/*", "*/.*"
 # Usage: _apply_directory_excludes <dest_parent> <dir_path> <excludes>
@@ -1702,70 +2267,147 @@ _apply_directory_excludes() {
       continue
     fi
 
-    # Only process patterns with directory separators
-    case "$exclude_pattern" in
-      */*)
-        local pattern_prefix="${exclude_pattern%%/*}"
-        local pattern_suffix="${exclude_pattern#*/}"
+    local pattern_suffix
+    pattern_suffix=$(_directory_exclude_suffix "$dir_path" "$exclude_pattern") || true
+    if [ -z "$pattern_suffix" ]; then
+      case "$exclude_pattern" in
+        */)
+          log_warn "Skipping overly broad exclude suffix: $exclude_pattern"
+          ;;
+        .git|*/.git|.git/*|*/.git/*)
+          log_warn "Skipping exclude pattern targeting .git metadata: $exclude_pattern"
+          ;;
+      esac
+      continue
+    fi
 
-        # Intentional glob pattern matching for directory prefix
-        # shellcheck disable=SC2254
-        case "$dir_path" in
-          $pattern_prefix)
-            local exclude_old_pwd
-            exclude_old_pwd=$(pwd)
-            cd "$dest_parent/$dir_path" 2>/dev/null || continue
+    local exclude_old_pwd
+    exclude_old_pwd=$(pwd)
+    cd "$dest_parent/$dir_path" 2>/dev/null || continue
 
-            local exclude_shopt_save
-            exclude_shopt_save="$(shopt -p dotglob 2>/dev/null || true)"
-            shopt -s dotglob 2>/dev/null || true
+    local exclude_shopt_save
+    exclude_shopt_save="$(shopt -p dotglob 2>/dev/null || true)"
+    shopt -s dotglob 2>/dev/null || true
 
-            local removed_any=0
-            for matched_path in $pattern_suffix; do
-              if [ -e "$matched_path" ]; then
-                if rm -rf "$matched_path" 2>/dev/null; then
-                  removed_any=1
-                fi
-              fi
-            done
-
-            eval "$exclude_shopt_save" 2>/dev/null || true
-            cd "$exclude_old_pwd" || true
-
-            if [ "$removed_any" -eq 1 ]; then
-              log_info "Excluded subdirectory $exclude_pattern"
-            fi
-            ;;
+    local removed_any=0
+    # shellcheck disable=SC2086
+    for matched_path in $pattern_suffix; do
+      if [ -e "$matched_path" ]; then
+        # Never remove .git directory via exclude patterns
+        case "$matched_path" in
+          .git|.git/*) continue ;;
         esac
-        ;;
-    esac
+        if rm -rf "$matched_path" 2>/dev/null; then
+          removed_any=1
+        fi
+      fi
+    done
+
+    eval "$exclude_shopt_save" 2>/dev/null || true
+    cd "$exclude_old_pwd" || true
+
+    if [ "$removed_any" -eq 1 ]; then
+      log_info "Excluded subdirectory $exclude_pattern"
+    fi
   done <<EOF
 $excludes
 EOF
 }
 
-# Copy directories matching patterns (typically git-ignored directories like node_modules)
-# Usage: copy_directories src_root dst_root dir_patterns excludes
-# dir_patterns: newline-separated directory names to copy (e.g., "node_modules", ".venv")
-# excludes: newline-separated directory patterns to exclude (supports globs like "node_modules/.cache")
-# WARNING: This copies entire directories including potentially sensitive files.
-#          Use gtr.copy.excludeDirs to exclude sensitive directories.
-copy_directories() {
+# Check whether any exclude pattern applies beneath a copied directory.
+# Usage: _has_subdir_excludes <dir_path> <excludes>
+_has_subdir_excludes() {
+  local dir_path="$1" excludes="$2"
+
+  [ -z "$excludes" ] && return 1
+
+  local exclude_pattern
+  while IFS= read -r exclude_pattern; do
+    [ -z "$exclude_pattern" ] && continue
+
+    if _is_unsafe_path "$exclude_pattern"; then
+      continue
+    fi
+
+    if _directory_exclude_suffix "$dir_path" "$exclude_pattern" >/dev/null; then
+      return 0
+    fi
+  done <<EOF
+$excludes
+EOF
+
+  return 1
+}
+
+# Copy a directory one direct child at a time, skipping excluded child subtrees
+# before they are copied. Deeper excludes are still removed after copy.
+# Usage: _selective_copy_dir <dir_path> <dst_root> <excludes>
+_selective_copy_dir() {
+  local dir_path="$1" dst_root="$2" excludes="$3"
+  local dest_dir="$dst_root/$dir_path"
+
+  mkdir -p "$dest_dir" || return 1
+
+  local find_results
+  find_results=$(find "$dir_path" -mindepth 1 -maxdepth 1 2>/dev/null || true)
+
+  local child_path child_name child_rel
+  while IFS= read -r child_path; do
+    [ -z "$child_path" ] && continue
+
+    child_name=$(basename "$child_path")
+    child_rel="$dir_path/$child_name"
+
+    if is_excluded "$child_rel" "$excludes" || is_excluded "$child_rel/" "$excludes"; then
+      log_info "Skipped excluded directory $child_rel"
+      continue
+    fi
+
+    if ! _fast_copy_dir "$child_path" "$dest_dir/"; then
+      return 1
+    fi
+  done <<EOF
+$find_results
+EOF
+
+  _apply_directory_excludes "$dst_root" "$dir_path" "$excludes"
+}
+
+# Return the number of path components in a directory pattern.
+# Usage: _directory_pattern_depth <pattern>
+_directory_pattern_depth() {
+  local pattern="$1"
+  local depth=1
+
+  while :; do
+    case "$pattern" in
+      */*)
+        depth=$((depth + 1))
+        pattern="${pattern#*/}"
+        ;;
+      *) break ;;
+    esac
+  done
+
+  printf '%s\n' "$depth"
+}
+
+# Resolve directory patterns once relative to a source root.
+# Literal paths use a direct filesystem check. Missing bare basenames retain
+# the legacy recursive fallback, batched into one scan. Single-star path globs
+# are bounded to their explicit component depth; only ** patterns recurse.
+# Usage: _resolve_directory_patterns <src_root> <dir_patterns>
+_resolve_directory_patterns() {
   local src_root="$1"
-  local dst_root="$2"
-  local dir_patterns="$3"
-  local excludes="$4"
-
-  if [ -z "$dir_patterns" ]; then
-    return 0
-  fi
-
+  local dir_patterns="$2"
   local old_pwd
   old_pwd=$(pwd)
   cd "$src_root" || return 1
 
-  local copied_count=0
-
+  local pattern
+  local bounded_max_depth=0
+  local -a bounded_expr=()
+  local -a recursive_expr=()
   while IFS= read -r pattern; do
     [ -z "$pattern" ] && continue
 
@@ -1774,58 +2416,396 @@ copy_directories() {
       continue
     fi
 
-    # Find directories matching the pattern
-    # Use -path for patterns with slashes (e.g., vendor/bundle), -name for basenames
-    # Note: case inside $() inside heredocs breaks Bash 3.2, so compute first
-    # Use -maxdepth 1 for simple basenames to avoid scanning entire repo (e.g., node_modules)
-    # Falls back to recursive search if shallow search finds nothing
-    local find_results
+    local find_results=""
     case "$pattern" in
-      */*) find_results=$(find . -type d -path "./$pattern" 2>/dev/null || true) ;;
-      *)   find_results=$(find . -maxdepth 1 -type d -name "$pattern" 2>/dev/null || true)
-           if [ -z "$find_results" ]; then
-             find_results=$(find . -type d -name "$pattern" 2>/dev/null || true)
-           fi ;;
+      *[\*\?\[]*)
+        case "$pattern" in
+          *'**'*)
+            [ "${#recursive_expr[@]}" -gt 0 ] && recursive_expr+=("-o")
+            recursive_expr+=("-path" "./$pattern")
+            ;;
+          */*)
+            local max_depth
+            max_depth=$(_directory_pattern_depth "$pattern")
+            [ "$max_depth" -gt "$bounded_max_depth" ] && bounded_max_depth="$max_depth"
+            [ "${#bounded_expr[@]}" -gt 0 ] && bounded_expr+=("-o")
+            bounded_expr+=("-path" "./$pattern")
+            ;;
+          *)
+            find_results=$(find . -maxdepth 1 -type d -name "$pattern" 2>/dev/null || true)
+            if [ -z "$find_results" ]; then
+              [ "${#recursive_expr[@]}" -gt 0 ] && recursive_expr+=("-o")
+              recursive_expr+=("-name" "$pattern")
+            fi
+            ;;
+        esac
+        ;;
+      *)
+        if [ -d "$pattern" ]; then
+          find_results="./$pattern"
+        else
+          case "$pattern" in
+            */*) ;;
+            *)
+              [ "${#recursive_expr[@]}" -gt 0 ] && recursive_expr+=("-o")
+              recursive_expr+=("-name" "$pattern")
+              ;;
+          esac
+        fi
+        ;;
     esac
 
-    while IFS= read -r dir_path; do
-      [ -z "$dir_path" ] && continue
-      dir_path="${dir_path#./}"
+    [ -n "$find_results" ] && printf '%s\n' "$find_results"
+  done <<EOF
+$dir_patterns
+EOF
 
-      is_excluded "$dir_path" "$excludes" && continue
-      [ ! -d "$dir_path" ] && continue
+  if [ "${#bounded_expr[@]}" -gt 0 ]; then
+    find . -maxdepth "$bounded_max_depth" -type d \( "${bounded_expr[@]}" \) 2>/dev/null || true
+  fi
 
-      local dest_dir="$dst_root/$dir_path"
-      local dest_parent
-      dest_parent=$(dirname "$dest_dir")
-      mkdir -p "$dest_parent"
+  if [ "${#recursive_expr[@]}" -gt 0 ]; then
+    find . -type d \( "${recursive_expr[@]}" \) 2>/dev/null || true
+  fi
 
-      # Copy directory using CoW when available (preserves symlinks as symlinks)
-      if _fast_copy_dir "$dir_path" "$dest_parent/"; then
+  cd "$old_pwd" || return 1
+}
+
+# Copy already-resolved directories from a source root.
+# Usage: _copy_resolved_directories src_root dst_root resolved_dirs excludes [dry_run]
+_copy_resolved_directories() {
+  local src_root="$1"
+  local dst_root="$2"
+  local resolved_dirs="$3"
+  local excludes="$4"
+  local dry_run="${5:-false}"
+
+  if [ -z "$resolved_dirs" ]; then
+    return 0
+  fi
+
+  local old_pwd
+  old_pwd=$(pwd)
+  cd "$src_root" || return 1
+
+  local copied_count=0
+  local dir_path
+  while IFS= read -r dir_path; do
+    [ -z "$dir_path" ] && continue
+    dir_path="${dir_path#./}"
+
+    is_excluded "$dir_path" "$excludes" && continue
+    [ ! -d "$dir_path" ] && continue
+
+    local dest_dir="$dst_root/$dir_path"
+    local dest_parent
+    dest_parent=$(dirname "$dest_dir")
+
+    if [ "$dry_run" = "true" ]; then
+      log_info "[dry-run] Would copy directory $dir_path"
+      copied_count=$((copied_count + 1))
+      continue
+    fi
+
+    mkdir -p "$dest_parent"
+
+    # Copy directory using CoW when available (preserves symlinks as symlinks)
+    if _has_subdir_excludes "$dir_path" "$excludes"; then
+      if _selective_copy_dir "$dir_path" "$dst_root" "$excludes"; then
         log_info "Copied directory $dir_path"
         copied_count=$((copied_count + 1))
-        _apply_directory_excludes "$dest_parent" "$dir_path" "$excludes"
       else
         log_warn "Failed to copy directory $dir_path"
       fi
-    done <<EOF
-$find_results
-EOF
+    elif _fast_copy_dir "$dir_path" "$dest_parent/"; then
+      log_info "Copied directory $dir_path"
+      copied_count=$((copied_count + 1))
+      _apply_directory_excludes "$dst_root" "$dir_path" "$excludes"
+    else
+      log_warn "Failed to copy directory $dir_path"
+    fi
   done <<EOF
-$dir_patterns
+$resolved_dirs
 EOF
 
   cd "$old_pwd" || return 1
 
   if [ "$copied_count" -gt 0 ]; then
-    log_info "Copied $copied_count directories"
+    if [ "$dry_run" = "true" ]; then
+      log_info "[dry-run] Would copy $copied_count directories"
+    else
+      log_info "Copied $copied_count directories"
+    fi
   fi
 
   return 0
 }
 
+# Copy directories matching patterns (typically git-ignored directories like node_modules)
+# Usage: copy_directories src_root dst_root dir_patterns excludes [dry_run]
+# dir_patterns: newline-separated repo-relative paths or glob patterns
+# excludes: newline-separated directory patterns to exclude (supports globs like "node_modules/.cache")
+# WARNING: This copies entire directories including potentially sensitive files.
+#          Use gtr.copy.excludeDirs to exclude sensitive directories.
+copy_directories() {
+  local src_root="$1"
+  local dst_root="$2"
+  local dir_patterns="$3"
+  local excludes="$4"
+  local dry_run="${5:-false}"
+
+  local resolved_dirs
+  resolved_dirs=$(_resolve_directory_patterns "$src_root" "$dir_patterns") || return 1
+  _copy_resolved_directories "$src_root" "$dst_root" "$resolved_dirs" "$excludes" "$dry_run"
+}
+
 # --- lib/hooks.sh ---
 # Hook execution system
+
+# ── Hook trust model ────────────────────────────────────────────────────
+# Hooks and executable defaults from .gtrconfig files (committed to
+# repositories) require explicit user approval before use. This prevents
+# malicious contributors from injecting arbitrary commands via shared config
+# files.
+#
+# Trust state is stored in ~/.config/gtr/trusted/<key>
+# where <key> is a SHA-256 of the canonical repo root plus trusted content hash.
+# Trust is scoped to repo identity + trusted .gtrconfig definitions, not repo
+# snapshot state.
+
+_GTR_TRUST_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gtr/trusted"
+
+# Read all trusted command definitions from a .gtrconfig file.
+# Usage: _hooks_read_definitions <config_file>
+_hooks_read_definitions() {
+  local config_file="$1"
+  local hook_content
+  hook_content=$(git config -f "$config_file" --get-regexp '^hooks\.|^defaults\.editor$|^defaults\.ai$' 2>/dev/null) || true
+  [ -n "$hook_content" ] || return 1
+  printf '%s\n' "$hook_content"
+}
+
+# Compute a content hash for trusted command definitions.
+# Usage: _hooks_content_hash <hook_content>
+_hooks_content_hash() {
+  local hook_content="$1"
+  [ -n "$hook_content" ] || return 1
+  printf '%s\n' "$hook_content" | shasum -a 256 | cut -d' ' -f1
+}
+
+# Compute a content hash of all current trusted command entries in a .gtrconfig file.
+# Usage: _hooks_current_content_hash <config_file>
+_hooks_current_content_hash() {
+  local config_file="$1"
+  local hook_content
+  hook_content=$(_hooks_read_definitions "$config_file") || return 1
+  _hooks_content_hash "$hook_content"
+}
+
+# Backward-compatible alias used by tests and older call sites.
+_hooks_file_hash() {
+  _hooks_current_content_hash "$1"
+}
+
+# Resolve the canonical repository root for a .gtrconfig file
+# Usage: _hooks_repo_root <config_file>
+_hooks_repo_root() {
+  local config_file="$1"
+  (
+    cd "$(dirname "$config_file")" 2>/dev/null &&
+    pwd -P
+  )
+}
+
+# Resolve the canonical path for a .gtrconfig file
+# Usage: _hooks_canonical_config_path <config_file>
+_hooks_canonical_config_path() {
+  local config_file="$1"
+  local repo_root
+  repo_root=$(_hooks_repo_root "$config_file") || return 1
+  printf '%s/%s\n' "$repo_root" "$(basename "$config_file")"
+}
+
+# Compute the repo-scoped trust key for reviewed trusted command content
+# Usage: _hooks_reviewed_trust_key <config_file> <hook_content>
+_hooks_reviewed_trust_key() {
+  local config_file="$1"
+  local hook_content="$2"
+  local hash repo_root
+  hash=$(_hooks_content_hash "$hook_content") || return 1
+  repo_root=$(_hooks_repo_root "$config_file") || return 1
+  printf '%s\n%s\n' "$repo_root" "$hash" | shasum -a 256 | cut -d' ' -f1
+}
+
+# Compute the repo-scoped trust key for the current trusted command content
+# Usage: _hooks_current_trust_key <config_file>
+_hooks_current_trust_key() {
+  local config_file="$1"
+  local hook_content
+  hook_content=$(_hooks_read_definitions "$config_file") || return 1
+  _hooks_reviewed_trust_key "$config_file" "$hook_content"
+}
+
+# Backward-compatible alias used by existing call sites.
+_hooks_trust_key() {
+  _hooks_current_trust_key "$1"
+}
+
+# Resolve the trust marker path for reviewed trusted command content
+# Usage: _hooks_reviewed_trust_path <config_file> <hook_content>
+_hooks_reviewed_trust_path() {
+  local config_file="$1"
+  local hook_content="$2"
+  local trust_key
+  trust_key=$(_hooks_reviewed_trust_key "$config_file" "$hook_content") || return 1
+  printf '%s/%s\n' "$_GTR_TRUST_DIR" "$trust_key"
+}
+
+# Resolve the trust marker path for a .gtrconfig file
+# Usage: _hooks_current_trust_path <config_file>
+_hooks_current_trust_path() {
+  local config_file="$1"
+  local trust_key
+  trust_key=$(_hooks_current_trust_key "$config_file") || return 1
+  printf '%s/%s\n' "$_GTR_TRUST_DIR" "$trust_key"
+}
+
+# Backward-compatible aliases used by existing call sites.
+_hooks_trust_path() {
+  _hooks_current_trust_path "$1"
+}
+
+_hooks_trust_path_for_content() {
+  _hooks_reviewed_trust_path "$1" "$2"
+}
+
+# Check whether a trust marker matches the canonical config path.
+# Usage: _hooks_marker_matches_config <trust_path> <config_file>
+_hooks_marker_matches_config() {
+  local trust_path="$1"
+  local config_file="$2"
+  local marker_content canonical_config_file
+
+  [ -f "$trust_path" ] || return 1
+  marker_content="$(cat "$trust_path" 2>/dev/null)" || return 1
+  canonical_config_file=$(_hooks_canonical_config_path "$config_file") || return 1
+  [ "$marker_content" = "$canonical_config_file" ]
+}
+
+# Check if .gtrconfig command definitions are trusted for the current repository
+# Usage: _hooks_are_trusted <config_file>
+# Returns: 0 if trusted (or no trusted command definitions), 1 if untrusted
+_hooks_are_trusted() {
+  local config_file="$1"
+  [ ! -f "$config_file" ] && return 0
+
+  local hook_content trust_path
+  hook_content=$(_hooks_read_definitions "$config_file") || return 0
+  trust_path=$(_hooks_reviewed_trust_path "$config_file" "$hook_content") || return 1
+  _hooks_marker_matches_config "$trust_path" "$config_file"
+}
+
+# Write a trust marker that matches the reviewed command definitions
+# Usage: _hooks_write_trust_marker <trust_path> [config_file]
+_hooks_write_trust_marker() {
+  local trust_path="$1"
+  local config_file="${2:-}"
+  local temp_path=""
+  local canonical_config_file=""
+
+  mkdir -p "$_GTR_TRUST_DIR" || return 1
+  canonical_config_file=$(_hooks_canonical_config_path "$config_file") || return 1
+  temp_path="$(mktemp "$_GTR_TRUST_DIR/.trust.XXXXXX")" || return 1
+
+  if ! printf '%s\n' "$canonical_config_file" > "$temp_path"; then
+    rm -f "$temp_path"
+    return 1
+  fi
+
+  if ! mv -f "$temp_path" "$trust_path"; then
+    rm -f "$temp_path"
+    return 1
+  fi
+}
+
+# Mark .gtrconfig command definitions as trusted
+# Usage: _hooks_mark_trusted <config_file>
+_hooks_mark_trusted() {
+  local config_file="$1"
+  local hook_content trust_path
+  hook_content=$(_hooks_read_definitions "$config_file") || return 0
+  trust_path=$(_hooks_reviewed_trust_path "$config_file" "$hook_content") || return 1
+
+  _hooks_write_trust_marker "$trust_path" "$config_file"
+}
+
+# Get hooks, filtering out untrusted .gtrconfig hooks with a warning
+# Usage: _hooks_get_trusted <phase>
+_hooks_get_trusted() {
+  local phase="$1"
+
+  # Always include hooks from git config (user controls their own .git/config)
+  local git_hooks
+  git_hooks=$(git config --get-all "gtr.hook.$phase" 2>/dev/null) || true
+
+  # Check .gtrconfig trust before including its hooks
+  local config_file
+  config_file=$(_gtrconfig_path)
+  local file_hooks=""
+
+  if [ -n "$config_file" ] && [ -f "$config_file" ]; then
+    if _hooks_are_trusted "$config_file"; then
+      file_hooks=$(git config -f "$config_file" --get-all "hooks.$phase" 2>/dev/null) || true
+    else
+      local untrusted_hooks
+      untrusted_hooks=$(git config -f "$config_file" --get-all "hooks.$phase" 2>/dev/null) || true
+      if [ -n "$untrusted_hooks" ]; then
+        log_warn "Untrusted .gtrconfig hooks for '$phase' phase — skipping"
+        log_warn "Review hooks in $config_file, then run: worktree-cli trust"
+      fi
+    fi
+  fi
+
+  # Merge and deduplicate
+  {
+    [ -n "$git_hooks" ] && printf '%s\n' "$git_hooks"
+    [ -n "$file_hooks" ] && printf '%s\n' "$file_hooks"
+  } | awk '!seen[$0]++'
+}
+
+# Report the outcome a successful hook phase will have without executing it.
+# Usage: _hooks_phase_status <phase>
+# Prints one of: none, ran, skipped-untrusted, partial
+_hooks_phase_status() {
+  local phase="$1"
+  local git_hooks="" config_file="" file_hooks=""
+  local has_runnable=0 has_untrusted=0
+
+  git_hooks=$(git config --get-all "gtr.hook.$phase" 2>/dev/null) || true
+  [ -n "$git_hooks" ] && has_runnable=1
+
+  config_file=$(_gtrconfig_path) || true
+  if [ -n "$config_file" ] && [ -f "$config_file" ]; then
+    file_hooks=$(git config -f "$config_file" --get-all "hooks.$phase" 2>/dev/null) || true
+    if [ -n "$file_hooks" ]; then
+      if _hooks_are_trusted "$config_file"; then
+        has_runnable=1
+      else
+        has_untrusted=1
+      fi
+    fi
+  fi
+
+  if [ "$has_runnable" -eq 1 ] && [ "$has_untrusted" -eq 1 ]; then
+    printf "partial"
+  elif [ "$has_runnable" -eq 1 ]; then
+    printf "ran"
+  elif [ "$has_untrusted" -eq 1 ]; then
+    printf "skipped-untrusted"
+  else
+    printf "none"
+  fi
+}
 
 # Run hooks for a specific phase
 # Usage: run_hooks phase [env_vars...]
@@ -1834,9 +2814,9 @@ run_hooks() {
   local phase="$1"
   shift
 
-  # Get hooks from git config and .gtrconfig file
+  # Get hooks, filtering untrusted .gtrconfig hooks
   local hooks
-  hooks=$(cfg_get_all "gtr.hook.$phase" "hooks.$phase")
+  hooks=$(_hooks_get_trusted "$phase")
 
   if [ -z "$hooks" ]; then
     # No hooks configured for this phase
@@ -1867,7 +2847,7 @@ run_hooks() {
       done
       # Execute the hook
       eval "$hook"
-    ); then
+    ) </dev/null; then
       log_info "Hook $hook_count completed successfully"
     else
       local rc=$?
@@ -1921,7 +2901,7 @@ run_hooks_export() {
   shift
 
   local hooks
-  hooks=$(cfg_get_all "gtr.hook.$phase" "hooks.$phase")
+  hooks=$(_hooks_get_trusted "$phase")
 
   if [ -z "$hooks" ]; then
     return 0
@@ -1944,7 +2924,7 @@ run_hooks_export() {
     log_info "Hook $hook_count: $hook"
 
     # eval directly (no subshell) so exports persist
-    eval "$hook" || log_warn "Hook $hook_count failed (continuing)"
+    eval "$hook" </dev/null || log_warn "Hook $hook_count failed (continuing)"
   done <<EOF
 $hooks
 EOF
@@ -1952,7 +2932,7 @@ EOF
 
 # --- lib/provider.sh ---
 # Remote hosting provider detection and CLI integration
-# Used by cmd_clean --merged to support GitHub (gh) and GitLab (glab)
+# Used by cmd_clean --merged/--closed to support GitHub (gh) and GitLab (glab)
 
 # Extract hostname from a git remote URL
 # Handles SSH shorthand, SSH with scheme, and HTTPS:
@@ -2049,28 +3029,145 @@ ensure_provider_cli() {
   esac
 }
 
-# Check if a branch has a merged PR/MR on the detected provider
-# Usage: check_branch_merged <provider> <branch>
-# Returns 0 if merged, 1 if not
-check_branch_merged() {
+# Normalize user-provided refs to plain branch names for provider filters.
+# Usage: normalize_target_ref [target_ref]
+normalize_target_ref() {
+  local target_ref="${1:-}"
+  local remote_ref
+
+  [ -n "$target_ref" ] || return 0
+
+  case "$target_ref" in
+    refs/heads/*)
+      printf "%s" "${target_ref#refs/heads/}"
+      ;;
+    refs/remotes/*)
+      remote_ref="${target_ref#refs/remotes/}"
+      printf "%s" "${remote_ref#*/}"
+      ;;
+    origin/*|upstream/*)
+      printf "%s" "${target_ref#*/}"
+      ;;
+    *)
+      if git show-ref --verify --quiet "refs/remotes/$target_ref" 2>/dev/null; then
+        printf "%s" "${target_ref#*/}"
+      else
+        printf "%s" "$target_ref"
+      fi
+      ;;
+  esac
+}
+
+# Check whether GitLab MR JSON includes a source-head SHA matching branch_tip.
+# Uses jq when available; otherwise falls back to exact JSON key extraction to
+# keep GitLab cleanup usable on systems without jq.
+# Usage: _gitlab_mr_matches_tip <mr_json> <branch_tip>
+_gitlab_mr_matches_tip() {
+  local mr_result="$1"
+  local branch_tip="$2"
+  local mr_matches
+
+  if command -v jq >/dev/null 2>&1; then
+    mr_matches=$(printf "%s" "$mr_result" | jq --arg branch_tip "$branch_tip" 'map(select((.sha // "") == $branch_tip or (.head_sha // "") == $branch_tip or (.diff_refs.head_sha // "") == $branch_tip)) | length' 2>/dev/null || true)
+    [ "${mr_matches:-0}" -gt 0 ]
+    return
+  fi
+
+  local compact_result objects object sha_field head_sha_field diff_refs
+  compact_result=$(printf "%s" "$mr_result" | tr -d '[:space:]')
+  objects=$(printf "%s" "$compact_result" | sed 's/},{/}\
+{/g')
+
+  while IFS= read -r object; do
+    sha_field=$(printf "%s" "$object" | sed -n 's/^[^{]*{[^{}]*"sha":"\([^"]*\)".*/\1/p')
+    [ "$sha_field" = "$branch_tip" ] && return 0
+
+    head_sha_field=$(printf "%s" "$object" | sed -n 's/^[^{]*{[^{}]*"head_sha":"\([^"]*\)".*/\1/p')
+    [ "$head_sha_field" = "$branch_tip" ] && return 0
+
+    diff_refs=$(printf "%s" "$object" | sed -n 's/.*"diff_refs":{\([^}]*\)}.*/\1/p')
+    case "$diff_refs" in
+      *"\"head_sha\":\"$branch_tip\""*)
+        return 0
+        ;;
+    esac
+  done <<EOF
+$objects
+EOF
+
+  return 1
+}
+
+# Check if a branch has a PR/MR with the requested state on the detected provider.
+# When branch_tip is provided, require the PR/MR to point at the same commit so
+# reused branch names do not match older PRs/MRs.
+# Usage: check_branch_pr_state <provider> <branch> <merged|closed> [target_ref] [branch_tip]
+# Returns 0 if found, 1 if not
+check_branch_pr_state() {
   local provider="$1"
   local branch="$2"
+  local pr_state="$3"
+  local target_ref="${4:-}"
+  local branch_tip="${5:-}"
+  local normalized_target_ref
+
+  case "$pr_state" in
+    merged|closed) ;;
+    *) return 1 ;;
+  esac
+
+  normalized_target_ref=$(normalize_target_ref "$target_ref") || true
 
   case "$provider" in
     github)
-      local pr_state
-      pr_state=$(gh pr list --head "$branch" --state merged --json state --jq '.[0].state' 2>/dev/null || true)
-      [ "$pr_state" = "MERGED" ]
+      local -a gh_args
+      local expected_state pr_matches
+      expected_state=$(printf "%s" "$pr_state" | tr '[:lower:]' '[:upper:]')
+      gh_args=(pr list --head "$branch" --state "$pr_state" --limit 1000)
+      if [ -n "$normalized_target_ref" ]; then
+        gh_args+=(--base "$normalized_target_ref")
+      fi
+      if [ -n "$branch_tip" ]; then
+        pr_matches=$(gh "${gh_args[@]}" --json state,headRefOid --jq "map(select(.state == \"$expected_state\" and .headRefOid == \"$branch_tip\")) | length" 2>/dev/null || true)
+      else
+        pr_matches=$(gh "${gh_args[@]}" --json state --jq "map(select(.state == \"$expected_state\")) | length" 2>/dev/null || true)
+      fi
+      [ "${pr_matches:-0}" -gt 0 ]
       ;;
     gitlab)
       local mr_result
-      mr_result=$(glab mr list --source-branch "$branch" --merged --per-page 1 --output json 2>/dev/null || true)
-      [ -n "$mr_result" ] && [ "$mr_result" != "[]" ] && [ "$mr_result" != "null" ]
+      local -a glab_args
+      glab_args=(mr list --source-branch "$branch" "--$pr_state" --all --output json)
+      if [ -n "$normalized_target_ref" ]; then
+        glab_args+=(--target-branch "$normalized_target_ref")
+      fi
+
+      mr_result=$(glab "${glab_args[@]}" 2>/dev/null || true)
+      [ -n "$mr_result" ] && [ "$mr_result" != "[]" ] && [ "$mr_result" != "null" ] || return 1
+
+      if [ -n "$branch_tip" ]; then
+        _gitlab_mr_matches_tip "$mr_result" "$branch_tip"
+        return
+      fi
+
+      return 0
       ;;
     *)
       return 1
       ;;
   esac
+}
+
+# Check if a branch has a merged PR/MR on the detected provider.
+# Usage: check_branch_merged <provider> <branch> [target_ref] [branch_tip]
+check_branch_merged() {
+  check_branch_pr_state "$1" "$2" merged "${3:-}" "${4:-}"
+}
+
+# Check if a branch has a closed, unmerged PR/MR on the detected provider.
+# Usage: check_branch_closed <provider> <branch> [target_ref] [branch_tip]
+check_branch_closed() {
+  check_branch_pr_state "$1" "$2" closed "${3:-}" "${4:-}"
 }
 
 # --- lib/adapters.sh ---
@@ -2093,8 +3190,8 @@ check_branch_merged() {
 #
 # Loading: file override (adapters/editor/<name>.sh) → registry → generic PATH fallback
 _EDITOR_REGISTRY="
-antigravity|agy|standard|Antigravity 'agy' command not found. Install from https://antigravity.google|workspace,dot
-atom|atom|standard|Atom not found. Install from https://atom.io|
+antigravity|agy-ide|standard|Antigravity 'agy-ide' command not found. Install from https://antigravity.google|workspace,dot
+atom|atom|standard|Atom (legacy) not found. Atom was sunset; see https://github.blog/news-insights/product-news/sunsetting-atom/|
 cursor|cursor|standard|Cursor not found. Install from https://cursor.com or enable the shell command.|workspace
 emacs|emacs|terminal|Emacs not found. Install from https://www.gnu.org/software/emacs/|background
 idea|idea|standard|IntelliJ IDEA 'idea' command not found. Enable shell launcher in Tools > Create Command-line Launcher|
@@ -2119,10 +3216,11 @@ zed|zed|standard|Zed not found. Install from https://zed.dev|
 #
 # Loading: file override (adapters/ai/<name>.sh) → registry → generic PATH fallback
 _AI_REGISTRY="
-aider|aider|Aider not found. Install with: pip install aider-chat|See https://aider.chat for more information
-auggie|auggie|Auggie CLI not found. Install with: npm install -g @augmentcode/auggie|See https://www.augmentcode.com/product/CLI for more information
+antigravity|agy|Antigravity CLI not found. Install from https://antigravity.google|See https://antigravity.google/docs/cli/getting-started for more information
+aider|aider|Aider not found. Install with: python -m pip install aider-install && aider-install|See https://aider.chat/docs/install.html for more information
+auggie|auggie|Auggie CLI not found. Install with: npm install -g @augmentcode/auggie|See https://docs.augmentcode.com/cli/overview for more information
 codex|codex|Codex CLI not found. Install with: npm install -g @openai/codex|Or: brew install codex;See https://github.com/openai/codex for more info
-continue|cn|Continue CLI not found. Install from https://continue.dev|See https://docs.continue.dev/cli/install for installation
+continue|cn|Continue CLI (legacy) not found.|Continue is no longer actively maintained; see https://github.com/continuedev/continue
 copilot|copilot|GitHub Copilot CLI not found.|Install with: npm install -g @github/copilot;Or: brew install copilot-cli;See https://github.com/github/copilot-cli for more information
 gemini|gemini|Gemini CLI not found. Install with: npm install -g @google/gemini-cli|Or: brew install gemini-cli;See https://github.com/google-gemini/gemini-cli for more info
 opencode|opencode|OpenCode not found. Install from https://opencode.ai|Make sure the 'opencode' CLI is available in your PATH
@@ -2225,7 +3323,8 @@ EOF
 
 # Generic adapter functions (used when no explicit adapter file exists)
 # These will be overridden if an adapter file is sourced
-# Globals set by load_editor_adapter: GTR_EDITOR_CMD, GTR_EDITOR_CMD_NAME
+# Globals set by load_editor_adapter:
+#   GTR_EDITOR_CMD, GTR_EDITOR_CMD_NAME, GTR_EDITOR_CMD_ARGS
 editor_can_open() {
   command -v "$GTR_EDITOR_CMD_NAME" >/dev/null 2>&1
 }
@@ -2241,12 +3340,11 @@ editor_open() {
     target="$workspace"
   fi
 
-  # $GTR_EDITOR_CMD may contain arguments (e.g., "code --wait")
-  # Using eval here is necessary to handle multi-word commands properly
-  eval "$GTR_EDITOR_CMD \"\$target\""
+  _run_configured_command "$GTR_EDITOR_CMD_NAME" "${GTR_EDITOR_CMD_ARGS[@]}" "$target"
 }
 
-# Globals set by load_ai_adapter: GTR_AI_CMD, GTR_AI_CMD_NAME
+# Globals set by load_ai_adapter:
+#   GTR_AI_CMD, GTR_AI_CMD_NAME, GTR_AI_CMD_ARGS
 ai_can_start() {
   command -v "$GTR_AI_CMD_NAME" >/dev/null 2>&1
 }
@@ -2254,9 +3352,154 @@ ai_can_start() {
 ai_start() {
   local path="$1"
   shift
-  # $GTR_AI_CMD may contain arguments (e.g., "bunx @github/copilot@latest")
-  # Using eval here is necessary to handle multi-word commands properly
-  (cd "$path" && eval "$GTR_AI_CMD \"\$@\"")
+  (cd "$path" && _run_configured_command "$GTR_AI_CMD_NAME" "${GTR_AI_CMD_ARGS[@]}" "$@")
+}
+
+# Assign an array to a caller-provided variable name.
+# Bash 3.2 has no namerefs, so this uses a safely quoted eval assignment.
+_set_array_var() {
+  local var_name="$1"
+  shift
+
+  case "$var_name" in
+    [a-zA-Z_][a-zA-Z0-9_]*) ;;
+    *) return 1 ;;
+  esac
+
+  local assignment="${var_name}=("
+  local item
+  for item in "$@"; do
+    assignment="${assignment}$(printf '%q ' "$item")"
+  done
+  assignment="${assignment})"
+
+  eval "$assignment"
+}
+
+# Split a config-supplied command string without shell evaluation.
+# Usage: _parse_configured_command <out_array_name> <command_string>
+_parse_configured_command() {
+  local out_var="$1"
+  local command_string="$2"
+  local length="${#command_string}"
+  local i=0 char="" token="" state="normal" escaped=0 token_started=0
+  local parsed_tokens=()
+
+  while [ "$i" -lt "$length" ]; do
+    char="${command_string:$i:1}"
+
+    case "$state" in
+      normal)
+        if [ "$escaped" -eq 1 ]; then
+          token="${token}${char}"
+          token_started=1
+          escaped=0
+        else
+          case "$char" in
+            "\\")
+              escaped=1
+              token_started=1
+              ;;
+            " " | $'\t' | $'\n')
+              if [ "$token_started" -eq 1 ]; then
+                parsed_tokens+=("$token")
+                token=""
+                token_started=0
+              fi
+              ;;
+            "'")
+              state="single"
+              token_started=1
+              ;;
+            '"')
+              state="double"
+              token_started=1
+              ;;
+            *)
+              token="${token}${char}"
+              token_started=1
+              ;;
+          esac
+        fi
+        ;;
+      single)
+        if [ "$char" = "'" ]; then
+          state="normal"
+        else
+          token="${token}${char}"
+        fi
+        ;;
+      double)
+        if [ "$escaped" -eq 1 ]; then
+          token="${token}${char}"
+          token_started=1
+          escaped=0
+        else
+          case "$char" in
+            "\\")
+              escaped=1
+              token_started=1
+              ;;
+            '"')
+              state="normal"
+              ;;
+            *)
+              token="${token}${char}"
+              token_started=1
+              ;;
+          esac
+        fi
+        ;;
+    esac
+
+    i=$((i + 1))
+  done
+
+  [ "$escaped" -eq 0 ] || return 1
+  [ "$state" = "normal" ] || return 1
+
+  if [ "$token_started" -eq 1 ]; then
+    parsed_tokens+=("$token")
+  fi
+
+  [ "${#parsed_tokens[@]}" -gt 0 ] || return 1
+  _set_array_var "$out_var" "${parsed_tokens[@]}"
+}
+
+_configured_command_is_wrapper() {
+  local cmd_name="$1"
+  case "$cmd_name" in
+    sh | bash | zsh | dash | ksh | fish | env | eval | source | . | python | python3 | node | ruby | perl | php | lua | pwsh | powershell)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+_configured_command_is_safe() {
+  [ "$#" -gt 0 ] || return 1
+
+  local cmd_name="$1"
+  shift
+
+  case "$cmd_name" in
+    */* | *\\*)
+      return 1
+      ;;
+  esac
+
+  if _configured_command_is_wrapper "$cmd_name" && [ "$#" -gt 0 ]; then
+    return 1
+  fi
+
+  return 0
+}
+
+# Run a config-supplied command argv that has already been parsed and validated.
+# Usage: _run_configured_command <argv...>
+_run_configured_command() {
+  [ "$#" -gt 0 ] || return 1
+  "$@"
 }
 
 # Standard AI adapter builder — used by adapter files that follow the common pattern
@@ -2370,14 +3613,41 @@ resolve_workspace_file() {
 # Usage: _load_adapter <type> <name> <label> <builtin_list> <path_hint>
 _load_adapter() {
   local type="$1" name="$2" label="$3" builtin_list="$4" path_hint="$5"
-  local adapter_file="$GTR_DIR/adapters/${type}/${name}.sh"
+  local parsed_args=()
+  if ! _parse_configured_command parsed_args "$name" \
+    || ! _configured_command_is_safe "${parsed_args[@]}"; then
+    log_error "$label '$name' is not a safe executable command"
+    log_info "Use a PATH command name, optionally with flags (e.g., 'code --wait')"
+    return 1
+  fi
+
+  local adapter_selector="${parsed_args[0]}"
+  local cmd_args=("${parsed_args[@]:1}")
+
+  local adapter_file="$GTR_DIR/adapters/${type}/${adapter_selector}.sh"
 
   # 1. Try loading explicit adapter file (custom overrides like claude, nano)
-  if [ -f "$adapter_file" ]; then
-    # shellcheck disable=SC1090
-    . "$adapter_file"
-    return 0
-  fi
+  case "$adapter_selector" in
+    */* | *..* | *\\*) ;;
+    *)
+      if [ -f "$adapter_file" ]; then
+        if [ "$type" = "editor" ]; then
+          # shellcheck disable=SC2034 # Used by sourced override adapters.
+          GTR_EDITOR_CMD="$name"
+          GTR_EDITOR_CMD_NAME="$adapter_selector"
+          GTR_EDITOR_CMD_ARGS=("${cmd_args[@]}")
+        else
+          # shellcheck disable=SC2034 # Used by sourced override adapters.
+          GTR_AI_CMD="$name"
+          GTR_AI_CMD_NAME="$adapter_selector"
+          GTR_AI_CMD_ARGS=("${cmd_args[@]}")
+        fi
+        # shellcheck disable=SC1090
+        . "$adapter_file"
+        return 0
+      fi
+      ;;
+  esac
 
   # 2. Try registry lookup (declarative adapters)
   local registry entry
@@ -2396,11 +3666,9 @@ _load_adapter() {
     return 0
   fi
 
-  # 3. Generic fallback: check if command exists in PATH
-  # Extract first word (command name) from potentially multi-word string
-  local cmd_name="${name%% *}"
-
-  if ! command -v "$cmd_name" >/dev/null 2>&1; then
+  # 3. Generic fallback: command already validated and resolved in PATH
+  local cmd_name="$adapter_selector"
+  if ! type -P "$cmd_name" >/dev/null 2>&1; then
     log_error "$label '$name' not found"
     log_info "Built-in adapters: $builtin_list"
     log_info "Or use any $label command available in your PATH (e.g., $path_hint)"
@@ -2410,18 +3678,24 @@ _load_adapter() {
   # Set globals for generic adapter functions
   # Note: $name may contain arguments (e.g., "code --wait", "bunx @github/copilot@latest")
   if [ "$type" = "editor" ]; then
+    # shellcheck disable=SC2034 # Exposed for adapter state/introspection.
     GTR_EDITOR_CMD="$name"
     GTR_EDITOR_CMD_NAME="$cmd_name"
+    # shellcheck disable=SC2034 # Used by sourced override adapters.
+    GTR_EDITOR_CMD_ARGS=("${cmd_args[@]}")
   else
+    # shellcheck disable=SC2034 # Exposed for adapter state/introspection.
     GTR_AI_CMD="$name"
     GTR_AI_CMD_NAME="$cmd_name"
+    # shellcheck disable=SC2034 # Used by sourced override adapters.
+    GTR_AI_CMD_ARGS=("${cmd_args[@]}")
   fi
 }
 
 load_editor_adapter() {
   local builtin_names
   builtin_names="$(_list_registry_names "$_EDITOR_REGISTRY"), nano"
-  _load_adapter "editor" "$1" "Editor" "$builtin_names" "code-insiders, fleet"
+  _load_adapter "editor" "$1" "Editor" "$builtin_names" "code-insiders, hx"
 }
 
 load_ai_adapter() {
@@ -2437,11 +3711,11 @@ load_ai_adapter() {
 
 # Config default helpers — single source of truth for editor/AI config keys
 _cfg_editor_default() {
-  cfg_default gtr.editor.default GTR_EDITOR_DEFAULT "none" defaults.editor
+  cfg_default_trusted_file gtr.editor.default GTR_EDITOR_DEFAULT "none" defaults.editor
 }
 
 _cfg_ai_default() {
-  cfg_default gtr.ai.default GTR_AI_DEFAULT "none" defaults.ai
+  cfg_default_trusted_file gtr.ai.default GTR_AI_DEFAULT "none" defaults.ai
 }
 
 # Open a worktree in an editor (shared by _auto_launch_editor and cmd_editor)
@@ -2519,16 +3793,25 @@ _print_adapter_list() {
   printf "%-15s %-15s %s\n" "---------------" "---------------" "-----"
 
   # Registry-defined adapters
-  local listed=" " line adapter_name
+  local listed=" " line adapter_name notes
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     adapter_name="${line%%|*}"
     listed="$listed$adapter_name "
+    notes=""
+    case "$subdir:$adapter_name" in
+      editor:atom|ai:continue) notes="Legacy compatibility" ;;
+    esac
     "$load_func" "$line"
     if $can_func 2>/dev/null; then
-      printf "%-15s %-15s %s\n" "$adapter_name" "[ready]" ""
+      printf "%-15s %-15s %s\n" "$adapter_name" "[ready]" "$notes"
     else
-      printf "%-15s %-15s %s\n" "$adapter_name" "[missing]" "Not found in PATH"
+      if [ -n "$notes" ]; then
+        notes="$notes; not found in PATH"
+      else
+        notes="Not found in PATH"
+      fi
+      printf "%-15s %-15s %s\n" "$adapter_name" "[missing]" "$notes"
     fi
   done <<EOF
 $registry
@@ -2563,7 +3846,6 @@ cmd_adapter() {
 
   _print_adapter_list "AI Tool Adapters" "$_AI_REGISTRY" "ai" "ai_can_start" "_load_from_ai_registry"
 
-  echo ""
   echo ""
   echo "Tip: Set defaults with:"
   echo "   worktree-cli config set gtr.editor.default <name>"
@@ -2651,37 +3933,136 @@ _clean_detect_provider() {
   return 1
 }
 
-# Check if a worktree should be skipped during merged cleanup.
+# Check if a worktree should be skipped during PR/MR cleanup.
 # Returns 0 if should skip, 1 if should process.
-# Usage: _clean_should_skip <dir> <branch>
+# Usage: _clean_should_skip <dir> <branch> [force] [active_worktree_path]
 _clean_should_skip() {
-  local dir="$1" branch="$2"
+  local dir="$1" branch="$2" force="${3:-0}" active_worktree_path="${4:-}"
+  local dir_canonical="$dir"
+  local active_worktree_canonical="$active_worktree_path"
+
+  if [ -n "$active_worktree_path" ]; then
+    dir_canonical=$(canonicalize_path "$dir" || printf "%s" "$dir")
+    active_worktree_canonical=$(canonicalize_path "$active_worktree_path" || printf "%s" "$active_worktree_path")
+  fi
+
+  if [ -n "$active_worktree_path" ] && [ "$dir_canonical" = "$active_worktree_canonical" ]; then
+    log_warn "Skipping $branch (current active worktree)"
+    return 0
+  fi
 
   if [ -z "$branch" ] || [ "$branch" = "(detached)" ]; then
     log_warn "Skipping $dir (detached HEAD)"
     return 0
   fi
 
-  if ! git -C "$dir" diff --quiet 2>/dev/null || \
-     ! git -C "$dir" diff --cached --quiet 2>/dev/null; then
-    log_warn "Skipping $branch (has uncommitted changes)"
+  if [ "$force" -eq 0 ]; then
+    if ! git -C "$dir" diff --quiet 2>/dev/null || \
+       ! git -C "$dir" diff --cached --quiet 2>/dev/null; then
+      log_warn "Skipping $branch (has uncommitted changes)"
+      return 0
+    fi
+
+    if [ -n "$(git -C "$dir" ls-files --others --exclude-standard 2>/dev/null)" ]; then
+      log_warn "Skipping $branch (has untracked files)"
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+# Recover registry entries that are locked but whose directories are gone
+# (e.g. an agent session crashed after its worktree directory was deleted).
+# `git worktree prune` skips locked entries by design, so they linger and
+# keep their branches checked out in a phantom worktree.
+# Usage: _clean_locked_phantoms repo_root yes_mode dry_run force
+_clean_locked_phantoms() {
+  local repo_root="$1" yes_mode="$2" dry_run="$3" force="${4:-0}"
+  local records
+  records=$(list_worktree_records "$repo_root")
+
+  local is_main="" dir="" wt_status="" line unlocked=0
+  while IFS= read -r line; do
+    case "$line" in
+      "")
+        if [ -n "$dir" ] && [ "$is_main" != "1" ] && [ "$wt_status" = "locked" ] && [ ! -e "$dir" ]; then
+          log_warn "Locked worktree entry with missing directory: $dir"
+          if [ "$dry_run" -eq 1 ]; then
+            log_info "[dry-run] Would unlock and prune: $dir"
+          elif [ "$force" -eq 1 ] || [ "$yes_mode" -eq 1 ] || \
+            prompt_yes_no "Unlock and prune '$dir'?"; then
+            if git -C "$repo_root" worktree unlock "$dir" 2>/dev/null; then
+              log_info "Unlocked missing worktree entry: $dir"
+              unlocked=$((unlocked + 1))
+            else
+              log_warn "Could not unlock worktree entry: $dir"
+            fi
+          else
+            log_info "Recover manually with: git worktree unlock '$dir' && git worktree prune"
+          fi
+        fi
+        is_main=""
+        dir=""
+        wt_status=""
+        ;;
+      "is_main "*)
+        is_main="${line#is_main }"
+        ;;
+      "path "*)
+        dir=$(_tsv_unescape_field "${line#path }")
+        ;;
+      "status "*)
+        wt_status="${line#status }"
+        ;;
+    esac
+  done <<EOF
+$records
+
+EOF
+
+  if [ "$unlocked" -gt 0 ]; then
+    git -C "$repo_root" worktree prune 2>/dev/null || true
+    log_info "Pruned $unlocked unlocked worktree entr$([ "$unlocked" -eq 1 ] && echo 'y' || echo 'ies')"
+  fi
+}
+
+# Check if a branch has any requested PR/MR cleanup state.
+# Returns 0 if matched, 1 if not.
+# Usage: _clean_branch_matches_pr_state provider branch target_ref branch_tip merged_mode closed_mode
+_clean_branch_matches_pr_state() {
+  local provider="$1" branch="$2" target_ref="$3" branch_tip="$4" merged_mode="$5" closed_mode="$6"
+
+  if [ "$merged_mode" -eq 1 ] && check_branch_merged "$provider" "$branch" "$target_ref" "$branch_tip"; then
     return 0
   fi
 
-  if [ -n "$(git -C "$dir" ls-files --others --exclude-standard 2>/dev/null)" ]; then
-    log_warn "Skipping $branch (has untracked files)"
+  if [ "$closed_mode" -eq 1 ] && check_branch_closed "$provider" "$branch" "$target_ref" "$branch_tip"; then
     return 0
   fi
 
   return 1
 }
 
-# Remove worktrees whose PRs/MRs are merged (handles squash merges)
-# Usage: _clean_merged repo_root base_dir prefix yes_mode dry_run
-_clean_merged() {
-  local repo_root="$1" base_dir="$2" prefix="$3" yes_mode="$4" dry_run="$5"
+# Remove worktrees whose PRs/MRs match requested cleanup states (handles squash merges)
+# Usage: _clean_prs repo_root base_dir prefix yes_mode dry_run [force] [active_worktree_path] [target_ref] [merged_mode] [closed_mode]
+_clean_prs() {
+  local repo_root="$1" base_dir="$2" prefix="$3" yes_mode="$4" dry_run="$5" force="${6:-0}" active_worktree_path="${7:-}" target_ref="${8:-}" merged_mode="${9:-0}" closed_mode="${10:-0}"
 
-  log_step "Checking for worktrees with merged PRs/MRs..."
+  # base_dir and prefix are kept for the helper contract. PR/MR cleanup uses
+  # Git's registry so nested registered worktrees are processed directly.
+  : "$base_dir" "$prefix"
+
+  local cleanup_label="matching"
+  if [ "$merged_mode" -eq 1 ] && [ "$closed_mode" -eq 1 ]; then
+    cleanup_label="merged or closed"
+  elif [ "$merged_mode" -eq 1 ]; then
+    cleanup_label="merged"
+  elif [ "$closed_mode" -eq 1 ]; then
+    cleanup_label="closed"
+  fi
+
+  log_step "Checking for worktrees with $cleanup_label PRs/MRs..."
 
   local provider
   provider=$(_clean_detect_provider) || exit 1
@@ -2693,61 +4074,83 @@ _clean_merged() {
   local removed=0 skipped=0
   local main_branch
   main_branch=$(current_branch "$repo_root")
+  local records
+  records=$(list_worktree_records "$repo_root")
 
-  for dir in "$base_dir/${prefix}"*; do
-    [ -d "$dir" ] || continue
+  local is_main="" dir="" branch="" line
+  while IFS= read -r line; do
+    case "$line" in
+      "")
+        if [ -n "$dir" ] && [ "$is_main" != "1" ]; then
+          local branch_tip
+          branch_tip=$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)
 
-    local branch
-    branch=$(current_branch "$dir") || true
+          # Skip main repo branch silently (not counted)
+          [ "$branch" = "$main_branch" ] && continue
 
-    # Skip main repo branch silently (not counted)
-    [ "$branch" = "$main_branch" ] && continue
+          if _clean_should_skip "$dir" "$branch" "$force" "$active_worktree_path"; then
+            skipped=$((skipped + 1))
+            continue
+          fi
 
-    if _clean_should_skip "$dir" "$branch"; then
-      skipped=$((skipped + 1))
-      continue
-    fi
+          # Check if branch has a PR/MR matching any requested state
+          if _clean_branch_matches_pr_state "$provider" "$branch" "$target_ref" "$branch_tip" "$merged_mode" "$closed_mode"; then
+            if [ "$dry_run" -eq 1 ]; then
+              log_info "[dry-run] Would remove: $branch ($dir)"
+              removed=$((removed + 1))
+            elif [ "$yes_mode" -eq 1 ] || prompt_yes_no "Remove worktree and delete branch '$branch'?"; then
+              log_step "Removing worktree: $branch"
 
-    # Check if branch has a merged PR/MR
-    if check_branch_merged "$provider" "$branch"; then
-      if [ "$dry_run" -eq 1 ]; then
-        log_info "[dry-run] Would remove: $branch ($dir)"
-        removed=$((removed + 1))
-      elif [ "$yes_mode" -eq 1 ] || prompt_yes_no "Remove worktree and delete branch '$branch'?"; then
-        log_step "Removing worktree: $branch"
+              if ! run_hooks_in preRemove "$dir" \
+                REPO_ROOT="$repo_root" \
+                WORKTREE_PATH="$dir" \
+                BRANCH="$branch"; then
+                log_warn "Pre-remove hook failed for $branch, skipping"
+                skipped=$((skipped + 1))
+                continue
+              fi
 
-        if ! run_hooks_in preRemove "$dir" \
-          REPO_ROOT="$repo_root" \
-          WORKTREE_PATH="$dir" \
-          BRANCH="$branch"; then
-          log_warn "Pre-remove hook failed for $branch, skipping"
-          skipped=$((skipped + 1))
-          continue
-        fi
+              if remove_worktree "$dir" "$force"; then
+                git branch -d "$branch" 2>/dev/null || git branch -D "$branch" 2>/dev/null || true
+                removed=$((removed + 1))
 
-        if remove_worktree "$dir" 0; then
-          git branch -d "$branch" 2>/dev/null || git branch -D "$branch" 2>/dev/null || true
-          removed=$((removed + 1))
-
-          if ! run_hooks postRemove \
-            REPO_ROOT="$repo_root" \
-            WORKTREE_PATH="$dir" \
-            BRANCH="$branch"; then
-            log_warn "Post-remove hook failed for $branch"
+                if ! run_hooks postRemove \
+                  REPO_ROOT="$repo_root" \
+                  WORKTREE_PATH="$dir" \
+                  BRANCH="$branch"; then
+                  log_warn "Post-remove hook failed for $branch"
+                fi
+              fi
+            else
+              log_warn "Skipped: $branch (user declined)"
+              skipped=$((skipped + 1))
+            fi
           fi
         fi
-      else
-        log_warn "Skipped: $branch (user declined)"
-        skipped=$((skipped + 1))
-      fi
-    fi
-  done
+        is_main=""
+        dir=""
+        branch=""
+        ;;
+      "is_main "*)
+        is_main="${line#is_main }"
+        ;;
+      "path "*)
+        dir=$(_tsv_unescape_field "${line#path }")
+        ;;
+      "branch "*)
+        branch=$(_tsv_unescape_field "${line#branch }")
+        ;;
+    esac
+  done <<EOF
+$records
+
+EOF
 
   echo ""
   if [ "$dry_run" -eq 1 ]; then
     log_info "Dry run complete. Would remove: $removed, Skipped: $skipped"
   else
-    log_info "Merged cleanup complete. Removed: $removed, Skipped: $skipped"
+    log_info "PR cleanup complete. Removed: $removed, Skipped: $skipped"
   fi
 }
 
@@ -2755,13 +4158,25 @@ _clean_merged() {
 cmd_clean() {
   local _spec
   _spec="--merged
+--closed
+--to: value
 --yes|-y
---dry-run|-n"
+--dry-run|-n
+--force|-f"
   parse_args "$_spec" "$@"
 
   local merged_mode="${_arg_merged:-0}"
+  local closed_mode="${_arg_closed:-0}"
+  local target_ref="${_arg_to:-}"
   local yes_mode="${_arg_yes:-0}"
   local dry_run="${_arg_dry_run:-0}"
+  local force="${_arg_force:-0}"
+  local active_worktree_path=""
+
+  if [ -n "$target_ref" ] && [ "$merged_mode" -ne 1 ] && [ "$closed_mode" -ne 1 ]; then
+    log_error "--to can only be used with --merged or --closed"
+    return 1
+  fi
 
   log_step "Cleaning up stale worktrees..."
 
@@ -2773,6 +4188,15 @@ cmd_clean() {
   resolve_repo_context || exit 1
 
   local repo_root="$_ctx_repo_root" base_dir="$_ctx_base_dir" prefix="$_ctx_prefix"
+
+  active_worktree_path=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  if [ -n "$active_worktree_path" ]; then
+    active_worktree_path=$(canonicalize_path "$active_worktree_path" || printf "%s" "$active_worktree_path")
+  fi
+
+  # Locked entries with missing directories survive `git worktree prune`;
+  # offer to unlock and prune them (may live outside base_dir)
+  _clean_locked_phantoms "$repo_root" "$yes_mode" "$dry_run" "$force"
 
   if [ ! -d "$base_dir" ]; then
     log_info "No worktrees directory to clean"
@@ -2803,11 +4227,12 @@ EOF
     log_info "Cleanup complete (no empty directories found)"
   fi
 
-  # --merged mode: remove worktrees with merged PRs/MRs (handles squash merges)
-  if [ "$merged_mode" -eq 1 ]; then
-    _clean_merged "$repo_root" "$base_dir" "$prefix" "$yes_mode" "$dry_run"
+  # PR/MR cleanup mode: remove worktrees with matching PRs/MRs (handles squash merges)
+  if [ "$merged_mode" -eq 1 ] || [ "$closed_mode" -eq 1 ]; then
+    _clean_prs "$repo_root" "$base_dir" "$prefix" "$yes_mode" "$dry_run" "$force" "$active_worktree_path" "$target_ref" "$merged_mode" "$closed_mode"
   fi
 }
+
 # --- lib/commands/completion.sh ---
 
 # Resolve a completion asset from supported install layouts.
@@ -3118,24 +4543,33 @@ cmd_copy() {
   src_path="$_ctx_worktree_path"
 
   # Get patterns (flag > config + .worktreeinclude)
-  local excludes
+  local excludes dir_includes="" dir_excludes=""
   if [ -z "$patterns" ]; then
     merge_copy_patterns "$repo_root"
 
     patterns="$_ctx_copy_includes" excludes="$_ctx_copy_excludes"
+    dir_includes=$(cfg_get_all gtr.copy.includeDirs copy.includeDirs)
+    dir_excludes=$(cfg_get_all gtr.copy.excludeDirs copy.excludeDirs)
   else
     excludes=$(cfg_get_all gtr.copy.exclude copy.exclude)
   fi
 
-  if [ -z "$patterns" ]; then
-    log_error "No patterns specified. Use '-- <pattern>...' or configure gtr.copy.include"
+  if [ -z "$patterns" ] && [ -z "$dir_includes" ]; then
+    log_error "No patterns specified. Use '-- <pattern>...' or configure gtr.copy.include or gtr.copy.includeDirs"
     exit 1
+  fi
+
+  # Directory discovery depends only on the source. Resolve it once so --all
+  # does not repeat the same filesystem scan for every target worktree.
+  local resolved_dirs=""
+  if [ -n "$dir_includes" ]; then
+    resolved_dirs=$(_resolve_directory_patterns "$src_path" "$dir_includes") || exit 1
   fi
 
   # Build target list for --all mode
   if [ "$all_mode" -eq 1 ]; then
     local all_branches
-    all_branches=$(list_worktree_branches "$base_dir" "$prefix")
+    all_branches=$(list_worktree_branches "$base_dir" "$prefix" "$repo_root")
     if [ -z "$all_branches" ]; then
       log_error "No worktrees found"
       exit 1
@@ -3160,10 +4594,12 @@ cmd_copy() {
 
     if [ "$dry_run" -eq 1 ]; then
       log_step "[dry-run] Would copy to: $dst_branch"
-      copy_patterns "$src_path" "$dst_path" "$patterns" "$excludes" "true" "true"
+      [ -n "$patterns" ] && copy_patterns "$src_path" "$dst_path" "$patterns" "$excludes" "true" "true"
+      [ -n "$resolved_dirs" ] && _copy_resolved_directories "$src_path" "$dst_path" "$resolved_dirs" "$dir_excludes" "true"
     else
       log_step "Copying to: $dst_branch"
-      copy_patterns "$src_path" "$dst_path" "$patterns" "$excludes" "true"
+      [ -n "$patterns" ] && copy_patterns "$src_path" "$dst_path" "$patterns" "$excludes" "true"
+      [ -n "$resolved_dirs" ] && _copy_resolved_directories "$src_path" "$dst_path" "$resolved_dirs" "$dir_excludes"
     fi
     copied_any=1
   done
@@ -3172,6 +4608,7 @@ cmd_copy() {
     log_warn "No files copied (source and target may be the same)"
   fi
 }
+
 # --- lib/commands/create.sh ---
 
 # Create command
@@ -3237,40 +4674,67 @@ _post_create_next_steps() {
 }
 
 # Determine the base ref for worktree creation
-# Usage: _create_resolve_from_ref <from_ref> <from_current> <repo_root>
+# Usage: _create_resolve_from_ref <from_ref> <from_current> <repo_root> [remote]
 # Prints: resolved ref
 _create_resolve_from_ref() {
-  local from_ref="$1" from_current="$2" repo_root="$3"
+  local from_ref="$1" from_current="$2" repo_root="$3" remote="${4:-$(resolve_default_remote)}"
 
   if [ -z "$from_ref" ]; then
     if [ "$from_current" -eq 1 ]; then
       from_ref=$(get_current_branch)
       if [ -z "$from_ref" ] || [ "$from_ref" = "HEAD" ]; then
         log_warn "Currently in detached HEAD state - falling back to default branch"
-        from_ref="origin/$(resolve_default_branch "$repo_root")"
+        from_ref="$remote/$(resolve_default_branch "$repo_root" "$remote")"
       else
         log_info "Creating from current branch: $from_ref"
       fi
     else
-      from_ref="origin/$(resolve_default_branch "$repo_root")"
+      from_ref="$remote/$(resolve_default_branch "$repo_root" "$remote")"
     fi
   fi
 
   printf "%s" "$from_ref"
 }
+
+# Print a stable, escaped record stream for scripting and agent integrations.
+# Format: key<tab>value, one record per line.
+_create_print_porcelain() {
+  local worktree_path="$1" branch_name="$2" hook_status="$3"
+  printf "path\t%s\n" "$(_tsv_escape_field "$worktree_path")"
+  printf "branch\t%s\n" "$(_tsv_escape_field "$branch_name")"
+  printf "hook_status\t%s\n" "$hook_status"
+}
+
+# Detect machine mode before parsing so all incidental stdout, including hook
+# output, can be redirected away from the stable record stream.
+_create_wants_porcelain() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --porcelain) return 0 ;;
+      --) return 1 ;;
+    esac
+  done
+  return 1
+}
+
 # shellcheck disable=SC2154  # _arg_* _pa_* set by parse_args, _ctx_* set by resolve_*
-cmd_create() {
+_cmd_create_impl() {
   local _spec
   _spec="--from: value
 --from-current
+--remote: value
 --track: value
 --no-copy
 --no-fetch
 --no-hooks
+--sparse
+--no-sparse
 --yes
 --force
 --name: value
 --folder: value
+--porcelain
 --editor|-e
 --ai|-a"
   parse_args "$_spec" "$@"
@@ -3278,16 +4742,28 @@ cmd_create() {
   local branch_name="${_pa_positional[0]:-}"
   local from_ref="${_arg_from:-}"
   local from_current="${_arg_from_current:-0}"
+  local remote="${_arg_remote:-$(resolve_default_remote)}"
   local track_mode="${_arg_track:-auto}"
   local skip_copy="${_arg_no_copy:-0}"
   local skip_fetch="${_arg_no_fetch:-0}"
   local skip_hooks="${_arg_no_hooks:-0}"
+  local sparse_flag="${_arg_sparse:-0}"
+  local no_sparse_flag="${_arg_no_sparse:-0}"
   local yes_mode="${_arg_yes:-0}"
   local force="${_arg_force:-0}"
   local custom_name="${_arg_name:-}"
   local folder_override="${_arg_folder:-}"
+  local porcelain="${_arg_porcelain:-0}"
   local open_editor="${_arg_editor:-0}"
   local start_ai="${_arg_ai:-0}"
+
+  if [ "$porcelain" -eq 1 ]; then
+    yes_mode=1
+    if [ "$open_editor" -eq 1 ] || [ "$start_ai" -eq 1 ]; then
+      log_error "--porcelain cannot be combined with --editor or --ai"
+      exit 1
+    fi
+  fi
 
   # Validate flag combinations
   if [ -n "$folder_override" ] && [ -n "$custom_name" ]; then
@@ -3326,17 +4802,46 @@ cmd_create() {
   fi
 
   # Determine from_ref with precedence: --from > --from-current > default
-  from_ref=$(_create_resolve_from_ref "$from_ref" "$from_current" "$repo_root")
+  from_ref=$(_create_resolve_from_ref "$from_ref" "$from_current" "$repo_root" "$remote")
+
+  # Decide whether to inherit sparse-checkout from the base worktree.
+  # Precedence: --no-sparse > --sparse > gtr.sparse.inherit (default on).
+  local sparse_inherit=0 native_sparse_supported=0
+  _git_supports_sparse_inheritance && native_sparse_supported=1
+  if [ "$no_sparse_flag" -eq 1 ]; then
+    sparse_inherit=0
+  elif [ "$sparse_flag" -eq 1 ]; then
+    sparse_inherit=1
+  elif [ "$native_sparse_supported" -eq 1 ] && cfg_bool gtr.sparse.inherit true; then
+    sparse_inherit=1
+  fi
+
+  local sparse_source="" no_checkout=0
+  if [ "$sparse_inherit" -eq 1 ]; then
+    if [ "$native_sparse_supported" -eq 1 ]; then
+      sparse_source=$(_resolve_sparse_source "$from_ref")
+    elif [ "$sparse_flag" -eq 1 ]; then
+      log_warn "Sparse-checkout inheritance requires Git 2.36+ — creating a full checkout"
+    fi
+    if [ -z "$sparse_source" ] && [ "$sparse_flag" -eq 1 ] && [ "$native_sparse_supported" -eq 1 ]; then
+      log_warn "No sparse-checkout source found for '$from_ref' — creating a full checkout"
+    fi
+  fi
+
+  # Git 2.36+ copies the caller's sparse settings during worktree add. Defer
+  # checkout only when a sparse caller must produce a full checkout; ordinary
+  # dense creation keeps the existing one-step path.
+  local current_worktree=""
+  if [ -z "$sparse_source" ] && [ "$native_sparse_supported" -eq 1 ]; then
+    current_worktree=$(git rev-parse --show-toplevel 2>/dev/null || true)
+    if _worktree_sparse_enabled "$current_worktree"; then
+      no_checkout=1
+    fi
+  fi
 
   # Construct folder name for display
   local folder_name
-  if [ -n "$folder_override" ]; then
-    folder_name=$(sanitize_branch_name "$folder_override")
-  elif [ -n "$custom_name" ]; then
-    folder_name="$(sanitize_branch_name "$branch_name")-${custom_name}"
-  else
-    folder_name=$(sanitize_branch_name "$branch_name")
-  fi
+  folder_name=$(_resolve_folder_name "$branch_name" "$custom_name" "$folder_override") || exit 1
 
   log_step "Creating worktree: $folder_name"
   echo "Location: $base_dir/${prefix}${folder_name}"
@@ -3344,7 +4849,24 @@ cmd_create() {
 
   # Create the worktree
   local worktree_path
-  if ! worktree_path=$(create_worktree "$base_dir" "$prefix" "$branch_name" "$from_ref" "$track_mode" "$skip_fetch" "$force" "$custom_name" "$folder_override"); then
+  # Only `git worktree add` uses sparse_source as its context; fetch and branch
+  # resolution retain the caller's repository configuration.
+  if ! worktree_path=$(create_worktree "$base_dir" "$prefix" "$branch_name" "$from_ref" "$track_mode" "$skip_fetch" "$force" "$custom_name" "$folder_override" "$remote" "$no_checkout" "$sparse_source"); then
+    exit 1
+  fi
+
+  if [ -n "$sparse_source" ]; then
+    if _worktree_is_sparse "$worktree_path"; then
+      log_info "Inherited sparse-checkout from $sparse_source"
+    else
+      log_warn "Sparse-checkout inheritance was not applied — falling back to a full checkout"
+      if ! _ensure_full_checkout "$worktree_path" 1; then
+        log_error "Could not populate worktree at $worktree_path"
+        exit 1
+      fi
+    fi
+  elif [ "$no_checkout" -eq 1 ] && ! _ensure_full_checkout "$worktree_path" 1; then
+    log_error "Could not populate full worktree at $worktree_path"
     exit 1
   fi
 
@@ -3354,15 +4876,24 @@ cmd_create() {
   fi
 
   # Run post-create hooks (unless --no-hooks)
+  local hook_status="disabled"
   if [ "$skip_hooks" -eq 0 ]; then
-    run_hooks_in postCreate "$worktree_path" \
+    hook_status=$(_hooks_phase_status postCreate)
+    if ! run_hooks_in postCreate "$worktree_path" \
       REPO_ROOT="$repo_root" \
       WORKTREE_PATH="$worktree_path" \
-      BRANCH="$branch_name"
+      BRANCH="$branch_name"; then
+      exit 1
+    fi
   fi
 
   echo ""
   log_info "Worktree created: $worktree_path"
+
+  if [ "$porcelain" -eq 1 ]; then
+    _create_print_porcelain "$worktree_path" "$branch_name" "$hook_status" >&3
+    return 0
+  fi
 
   # Auto-launch editor/AI or show next steps
   [ "$open_editor" -eq 1 ] && { _auto_launch_editor "$worktree_path" || true; }
@@ -3371,6 +4902,15 @@ cmd_create() {
     _post_create_next_steps "$branch_name" "$folder_name" "$folder_override" "$repo_root" "$base_dir" "$prefix"
   fi
 }
+
+cmd_create() {
+  if _create_wants_porcelain "$@"; then
+    _cmd_create_impl "$@" 3>&1 1>&2
+  else
+    _cmd_create_impl "$@"
+  fi
+}
+
 # --- lib/commands/doctor.sh ---
 
 # Doctor command (health check)
@@ -3469,19 +5009,19 @@ cmd_doctor() {
           if command -v gh >/dev/null 2>&1; then
             echo "[OK] GitHub CLI: $(gh --version 2>/dev/null | head -1)"
           else
-            echo "[!] GitHub CLI: not found (needed for: clean --merged)"
+            echo "[!] GitHub CLI: not found (needed for: clean --merged/--closed)"
           fi
           ;;
         gitlab)
           if command -v glab >/dev/null 2>&1; then
             echo "[OK] GitLab CLI: $(glab --version 2>/dev/null | head -1)"
           else
-            echo "[!] GitLab CLI: not found (needed for: clean --merged)"
+            echo "[!] GitLab CLI: not found (needed for: clean --merged/--closed)"
           fi
           ;;
       esac
     else
-      echo "[i] Provider: unknown (set gtr.provider for clean --merged)"
+      echo "[i] Provider: unknown (set gtr.provider for clean --merged/--closed)"
     fi
   fi
 
@@ -3601,16 +5141,21 @@ feature/user-auth becomes folder "feature-user-auth").
 Options:
   --from <ref>        Create from a specific ref (default: default branch)
   --from-current      Create from the current branch (for parallel variants)
+  --remote <name>     Remote used for default base refs (default: gtr.defaultRemote)
   --track <mode>      Branch tracking mode: auto|remote|local|none (default: auto)
                       auto: tries remote first, then local, then creates new
   --no-copy           Skip file copying (gtr.copy.include patterns)
   --no-fetch          Skip git fetch before creating
   --no-hooks          Skip post-create hooks
+  --sparse            Inherit sparse-checkout from the base worktree (Git 2.36+)
+  --no-sparse         Force a full checkout (override gtr.sparse.inherit)
   --force             Allow same branch in multiple worktrees
                       (requires --name or --folder to distinguish them)
   --name <suffix>     Custom folder name suffix (appended after branch name)
   --folder <name>     Custom folder name (replaces default entirely)
   --yes               Non-interactive mode (skip prompts)
+  --porcelain         Machine-readable key<TAB>value output (implies --yes)
+                      Cannot be combined with --editor or --ai
   -e, --editor        Open in editor after creation
   -a, --ai            Start AI tool after creation
 
@@ -3618,9 +5163,44 @@ Examples:
   worktree-cli new feature/user-auth                 # Folder: feature-user-auth
   worktree-cli new hotfix --from v2.0.0              # Branch from tag
   worktree-cli new my-feature --from-current         # Branch from current HEAD
+  worktree-cli new agent-task --porcelain             # Stable output for automation
   worktree-cli new feature -e -a                     # Create, open editor + AI
   worktree-cli new feature --force --name backend    # Second worktree for same branch
   worktree-cli new feature --folder my-dir           # Custom folder name
+EOF
+}
+
+_help_pr() {
+  cat <<'EOF'
+worktree-cli pr - Create a worktree for a GitHub pull request
+
+Usage: worktree-cli pr <number|url|branch> [options]
+
+Creates a worktree from a GitHub pull request, similar to gh pr checkout.
+Uses gh's native worktree checkout when available and a compatible fallback
+otherwise, preserving configured Git remotes and protocols.
+The default local branch is the PR head branch so GitHub CLI can infer the PR
+from inside the worktree. Requires GitHub CLI (gh) for PR lookup.
+
+Options:
+  -b, --branch <name>  Local branch name to use (default: PR head branch)
+  -R, --repo <repo>    Select GitHub repository for gh pr view
+  --remote <name>      Override remote/repository used to fetch refs/pull/<number>/head
+  --no-copy            Skip file copying (gtr.copy.include patterns)
+  --no-hooks           Skip post-create hooks
+  --force              Allow same branch in multiple worktrees
+                       (requires --name or --folder to distinguish worktrees)
+  --name <suffix>      Custom folder name suffix (appended after branch name)
+  --folder <name>      Custom folder name (replaces default entirely)
+  --yes                Non-interactive mode (skip prompts)
+  -e, --editor         Open in editor after creation
+  -a, --ai             Start AI tool after creation
+
+Examples:
+  worktree-cli pr 123                         # Branch/folder from PR head branch
+  worktree-cli pr 123 --branch review/fix     # Custom local branch
+  worktree-cli pr https://github.com/OWNER/REPO/pull/123 --folder review
+  gtr pr 123 --cd                        # With shell integration
 EOF
 }
 
@@ -3640,12 +5220,14 @@ Special:
   Use '1' to open the main repo root: worktree-cli editor 1
 
 Available editors:
-  antigravity, atom, cursor, emacs, idea, nano, nvim, pycharm, sublime, vim,
-  vscode, webstorm, zed, none (or any command in your PATH)
+  antigravity, cursor, emacs, idea, nano, nvim, pycharm, sublime, vim,
+  vscode, webstorm, zed, none (or any safe command in your PATH)
+  Legacy compatibility: atom
 
 Examples:
   worktree-cli editor my-feature                     # Uses default editor
   worktree-cli editor my-feature --editor vscode     # Override with vscode
+  worktree-cli editor my-feature --editor "nano -w"  # Override-backed adapter with flags
   worktree-cli editor 1                              # Open main repo
 EOF
 }
@@ -3667,12 +5249,14 @@ Special:
   Use '1' to start AI in the main repo root: worktree-cli ai 1
 
 Available AI tools:
-  aider, auggie, claude, codex, continue, copilot, cursor, gemini,
-  opencode, none (or any command in your PATH)
+  antigravity, aider, auggie, claude, codex, copilot, cursor, gemini,
+  opencode, none (or any safe command in your PATH)
+  Legacy compatibility: continue
 
 Examples:
   worktree-cli ai my-feature                         # Uses default AI tool
   worktree-cli ai my-feature --ai aider              # Override with aider
+  worktree-cli ai my-feature --ai "claude --continue"
   worktree-cli ai my-feature -- --verbose            # Pass args to AI tool
   worktree-cli ai 1                                  # AI in main repo
 EOF
@@ -3839,9 +5423,14 @@ Examples:
   worktree-cli config                                # List all config
   worktree-cli config list --local                   # List local config only
   worktree-cli config set gtr.editor.default cursor  # Set default editor
+  worktree-cli config set gtr.editor.default "code --wait"
   worktree-cli config add gtr.copy.include ".env*"   # Add copy pattern
   worktree-cli config get gtr.ai.default             # Get AI tool setting
   worktree-cli config unset gtr.worktrees.prefix     # Remove prefix setting
+
+Generic editor/AI defaults must be safe PATH commands. Filesystem paths
+such as ./tool and shell-wrapper forms such as sh -c ... are rejected.
+Override-backed adapters like claude, cursor, and nano may include flags.
 EOF
 }
 
@@ -3867,8 +5456,10 @@ worktree-cli adapter - List available adapters
 Usage: worktree-cli adapter
 
 Lists all built-in editor and AI tool adapters, along with their availability
-on the current system. Any command in your PATH can also be used as an
-editor or AI tool without a built-in adapter.
+on the current system. Safe PATH commands can also be used without a built-in
+adapter. Path-based commands like ./tool and shell wrappers like sh -c are
+rejected, while override-backed adapters such as claude, cursor, and nano may
+include flags.
 
 Examples:
   worktree-cli adapter                               # Show all adapters
@@ -3882,19 +5473,30 @@ worktree-cli clean - Remove stale worktrees
 Usage: worktree-cli clean [options]
 
 Removes empty worktree directories and optionally removes worktrees whose
-PRs/MRs have been merged. Auto-detects GitHub (gh) or GitLab (glab) from
-the remote URL.
+PRs/MRs have been merged or closed. Auto-detects GitHub (gh) or GitLab
+(glab) from the remote URL.
+
+Also detects registry entries that are locked but whose directories no
+longer exist (git worktree prune skips locked entries) and offers to
+unlock and prune them. Confirmed automatically with --force or --yes.
 
 Options:
   --merged            Also remove worktrees with merged PRs/MRs
+  --closed            Also remove worktrees with closed PRs/MRs
+  --to <ref>          Only remove worktrees for PRs/MRs targeting <ref>
   --yes, -y           Skip confirmation prompts
   --dry-run, -n       Show what would be removed without removing
+  --force, -f         Force removal even if worktree has uncommitted changes or untracked files
 
 Examples:
   worktree-cli clean                                 # Clean empty directories
   worktree-cli clean --merged                        # Also clean merged PRs
-  worktree-cli clean --merged --dry-run              # Preview merged cleanup
+  worktree-cli clean --closed                        # Also clean closed PRs
+  worktree-cli clean --merged --closed --to main     # Clean merged or closed PRs targeting main
+  worktree-cli clean --merged --dry-run              # Preview PR cleanup
   worktree-cli clean --merged --yes                  # Auto-confirm everything
+  worktree-cli clean --merged --force                # Force-clean, ignoring local changes
+  worktree-cli clean --merged --force --yes          # Force-clean and auto-confirm
 EOF
 }
 
@@ -3930,8 +5532,9 @@ worktree-cli init - Generate shell integration
 
 Usage: worktree-cli init <shell> [--as <name>]
 
-Generates shell functions for enhanced features like 'gtr cd <branch>'
-and 'gtr new <branch> --cd', which can change the current shell directory.
+Generates shell functions for enhanced features like 'gtr cd <branch>',
+'gtr new <branch> --cd', and 'gtr pr <number> --cd', which can change the
+current shell directory.
 Add to your shell configuration.
 
 Output is cached to ~/.cache/gtr/ for fast shell startup (~1ms vs ~60ms).
@@ -3948,17 +5551,17 @@ Options:
 Setup (sources cached output directly for fast startup):
   # Bash (add to ~/.bashrc)
   _gtr_init="${XDG_CACHE_HOME:-$HOME/.cache}/gtr/init-gtr.bash"
-  [[ -f "$_gtr_init" ]] || eval "$(worktree-cli init bash)" || true
+  [[ -f "$_gtr_init" ]] && head -n 1 "$_gtr_init" | grep -q ' init=6 ' || eval "$(worktree-cli init bash)" || true
   source "$_gtr_init" 2>/dev/null || true; unset _gtr_init
 
   # Zsh (add to ~/.zshrc)
   _gtr_init="${XDG_CACHE_HOME:-$HOME/.cache}/gtr/init-gtr.zsh"
-  [[ -f "$_gtr_init" ]] || eval "$(worktree-cli init zsh)" || true
+  [[ -f "$_gtr_init" ]] && head -n 1 "$_gtr_init" | grep -q ' init=6 ' || eval "$(worktree-cli init zsh)" || true
   source "$_gtr_init" 2>/dev/null || true; unset _gtr_init
 
   # Fish (add to ~/.config/fish/config.fish)
   set -l _gtr_init (test -n "$XDG_CACHE_HOME" && echo $XDG_CACHE_HOME || echo $HOME/.cache)/gtr/init-gtr.fish
-  test -f "$_gtr_init"; or worktree-cli init fish >/dev/null 2>&1
+  test -f "$_gtr_init"; and head -n 1 "$_gtr_init" | string match -q '* init=6 *'; or worktree-cli init fish >/dev/null 2>&1
   source "$_gtr_init" 2>/dev/null
 
   # Custom function name (avoids conflict with coreutils gtr)
@@ -3966,6 +5569,7 @@ Setup (sources cached output directly for fast startup):
 
 After setup:
   gtr new my-feature --cd                        # create and cd into worktree
+  gtr pr 123 --cd                                # create PR worktree and cd
   gtr cd my-feature                             # cd to worktree
   gtr cd 1                                      # cd to main repo
   gtr cd                                        # interactive picker (requires fzf)
@@ -3979,6 +5583,29 @@ Command palette (gtr cd with no arguments, requires fzf):
   ctrl-y      copy files to worktree
   ctrl-r      refresh list
   esc         cancel
+EOF
+}
+
+_help_trust() {
+  cat <<'EOF'
+worktree-cli trust - Trust .gtrconfig commands
+
+Usage: worktree-cli trust
+
+Reviews and approves executable commands defined in the repository's
+.gtrconfig file. Hooks and editor/AI defaults from .gtrconfig are not
+used until explicitly trusted.
+
+This prevents malicious contributors from injecting arbitrary shell
+commands via shared .gtrconfig files. Trust is stored per repository
+path plus executable command definitions in ~/.config/gtr/trusted/ and
+must be re-approved if those commands change.
+
+Hooks and defaults from your local git config (.git/config, ~/.gitconfig)
+are always trusted since you control those files directly.
+
+Examples:
+  worktree-cli trust                                 # Review and approve commands
 EOF
 }
 
@@ -4054,6 +5681,7 @@ CORE COMMANDS (daily workflow):
          Create a new worktree (folder named after branch)
          --from <ref>: create from specific ref
          --from-current: create from current branch (for parallel variants)
+         --remote <name>: remote used for default base refs
          --track <mode>: tracking mode (auto|remote|local|none)
          --no-copy: skip file copying
          --no-fetch: skip git fetch
@@ -4061,6 +5689,21 @@ CORE COMMANDS (daily workflow):
          --force: allow same branch in multiple worktrees (requires --name or --folder)
          --name <suffix>: custom folder name suffix (e.g., backend, frontend)
          --folder <name>: custom folder name (replaces default, useful for long branches)
+         --yes: non-interactive mode
+         --porcelain: machine-readable key<TAB>value output (implies --yes)
+         -e, --editor: open in editor after creation
+         -a, --ai: start AI tool after creation
+
+  pr <number|url|branch> [options]
+         Create a worktree from a GitHub pull request (requires gh)
+         -b, --branch <name>: local branch name (default: PR head branch)
+         -R, --repo <repo>: repository for gh pr view
+         --remote <name>: override remote/repository used to fetch refs/pull/<number>/head
+         --no-copy: skip file copying
+         --no-hooks: skip post-create hooks
+         --force: allow same branch in multiple worktrees (requires --name or --folder)
+         --name <suffix>: custom folder name suffix
+         --folder <name>: custom folder name
          --yes: non-interactive mode
          -e, --editor: open in editor after creation
          -a, --ai: start AI tool after creation
@@ -4142,22 +5785,30 @@ SETUP & MAINTENANCE:
 
   adapter
          List available editor & AI tool adapters
-         Note: Any command in your PATH can be used (e.g., code-insiders, bunx)
+         Note: Safe PATH commands can be used (e.g., code --wait, bunx @github/copilot@latest)
 
   clean [options]
          Remove stale/prunable worktrees and empty directories
          --merged: also remove worktrees with merged PRs/MRs
+         --closed: also remove worktrees with closed PRs/MRs
+         --to <ref>: limit PR cleanup to PRs/MRs targeting <ref>
                    Auto-detects GitHub (gh) or GitLab (glab) from remote URL
                    Override: worktree-cli config set gtr.provider gitlab
          --yes, -y: skip confirmation prompts
          --dry-run, -n: show what would be removed without removing
+         --force, -f: force removal even if worktree has uncommitted changes or untracked files
+
+  trust
+         Review and approve .gtrconfig executable commands
+         Hooks and editor/AI defaults from .gtrconfig are not used until trusted
+         Trust is re-required when executable command entries change
 
   completion <shell>
          Generate shell completions (bash, zsh, fish)
          Usage: eval "$(worktree-cli completion zsh)"
 
   init <shell> [--as <name>]
-         Generate shell integration for gtr cd and gtr new --cd (bash, zsh, fish)
+         Generate shell integration for gtr cd, gtr new --cd, and gtr pr --cd (bash, zsh, fish)
          --as <name>: custom function name (default: gtr)
          Output is cached for fast startup (refreshes when 'worktree-cli init' runs)
          See worktree-cli help init for recommended setup
@@ -4177,6 +5828,7 @@ WORKFLOW EXAMPLES:
 
   # Daily workflow
   worktree-cli new feature/user-auth               # Create worktree (folder: feature-user-auth)
+  worktree-cli pr 123                              # Create worktree for pull request #123
   worktree-cli editor feature/user-auth            # Open in editor
   worktree-cli ai feature/user-auth                # Start AI tool
 
@@ -4186,6 +5838,7 @@ WORKFLOW EXAMPLES:
 
   # Navigate to worktree directory
   gtr new hotfix --cd                          # Create and cd into worktree (with shell integration)
+  gtr pr 123 --cd                              # Create PR worktree and cd
   gtr cd                                    # Interactive picker (requires fzf)
   gtr cd feature/user-auth                  # With shell integration (worktree-cli init)
   cd "$(worktree-cli go feature/user-auth)"      # Without shell integration
@@ -4216,19 +5869,22 @@ CONFIGURATION OPTIONS:
   gtr.worktrees.dir        Worktrees base directory
   gtr.worktrees.prefix     Worktree folder prefix (default: "")
   gtr.defaultBranch        Default branch (default: auto)
+  gtr.defaultRemote        Default remote (default: origin)
   gtr.editor.default       Default editor
-                           Options: antigravity, atom, cursor, emacs,
-                           idea, nano, nvim, pycharm, sublime, vim,
-                           vscode, webstorm, zed, none
+                           Options: antigravity, cursor, emacs, idea, nano,
+                           nvim, pycharm, sublime, vim, vscode, webstorm,
+                           zed, none (legacy: atom)
   gtr.editor.workspace     Workspace file for VS Code/Cursor/Antigravity
                            (relative path, auto-detects, or "none")
   gtr.ai.default           Default AI tool
-                           Options: aider, auggie, claude, codex, continue,
-                           copilot, cursor, gemini, opencode, none
+                           Options: antigravity, aider, auggie, claude,
+                           codex, copilot, cursor, gemini, opencode, none
+                           (legacy: continue)
   gtr.copy.include         Files to copy (multi-valued)
   gtr.copy.exclude         Files to exclude (multi-valued)
   gtr.copy.includeDirs     Directories to copy (multi-valued)
                            Example: node_modules, .venv, vendor
+                           Supports repo-relative globs; ** matches recursively
                            WARNING: May include sensitive files!
                            Use gtr.copy.excludeDirs to exclude them.
   gtr.copy.excludeDirs     Directories to exclude (multi-valued)
@@ -4236,7 +5892,7 @@ CONFIGURATION OPTIONS:
   gtr.hook.postCreate      Post-create hooks (multi-valued)
   gtr.hook.preRemove       Pre-remove hooks (multi-valued, abort on failure)
   gtr.hook.postRemove      Post-remove hooks (multi-valued)
-  gtr.hook.postCd          Post-cd hooks (multi-valued, gtr cd / gtr new --cd only)
+  gtr.hook.postCd          Post-cd hooks (multi-valued, gtr cd / gtr new --cd / gtr pr --cd only)
   gtr.ui.color             Color output mode (auto, always, never; default: auto)
 
 ────────────────────────────────────────────────────────────────────────────────
@@ -4312,10 +5968,11 @@ cmd_init() {
       ;;
   esac
 
-  # Generate output (cached to ~/.cache/gtr/, auto-invalidates on version change)
+  # Generate output (cached to ~/.cache/gtr/, auto-invalidates on shell integration changes)
   local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/gtr"
   local cache_file="$cache_dir/init-${func_name}.${shell}"
-  local cache_stamp="# gtr-cache: version=${GTR_VERSION:-unknown} func=$func_name shell=$shell"
+  local cache_schema="${GTR_INIT_CACHE_VERSION:-6}"
+  local cache_stamp="# gtr-cache: version=${GTR_VERSION:-unknown} init=${cache_schema} func=$func_name shell=$shell"
 
   # Return cached output if version matches
   if [ -f "$cache_file" ]; then
@@ -4336,13 +5993,154 @@ cmd_init() {
   fi
 }
 
+_init_emit_posix_trust_helpers() {
+  local shell_prelude="$1"
+  local template
+
+  template=$(cat <<'EOF'
+__FUNC___gtrconfig_path() {
+__SHELL_PRELUDE__
+  local _gtr_git_common_dir _gtr_repo_root
+  _gtr_git_common_dir="$(git rev-parse --git-common-dir 2>/dev/null)" || return 1
+
+  if [ "$_gtr_git_common_dir" = ".git" ]; then
+    _gtr_repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
+  else
+    _gtr_repo_root="${_gtr_git_common_dir%/.git}"
+  fi
+
+  printf '%s/.gtrconfig\n' "$_gtr_repo_root"
+}
+
+__FUNC___hooks_current_content_hash() {
+__SHELL_PRELUDE__
+  local _gtr_config_file="$1"
+  local _gtr_hook_defs
+  _gtr_hook_defs="$(git config -f "$_gtr_config_file" --get-regexp '^hooks\.|^defaults\.editor$|^defaults\.ai$' 2>/dev/null)" || return 1
+  printf '%s\n' "$_gtr_hook_defs" | shasum -a 256 | cut -d' ' -f1
+}
+
+__FUNC___hooks_repo_root() {
+__SHELL_PRELUDE__
+  local _gtr_config_file="$1"
+  cd "$(dirname "$_gtr_config_file")" 2>/dev/null && pwd -P
+}
+
+__FUNC___hooks_canonical_config_path() {
+__SHELL_PRELUDE__
+  local _gtr_config_file="$1"
+  local _gtr_repo_root
+  _gtr_repo_root="$(__FUNC___hooks_repo_root "$_gtr_config_file" 2>/dev/null)" || return 1
+  printf '%s/%s\n' "$_gtr_repo_root" "$(basename "$_gtr_config_file")"
+}
+
+__FUNC___hooks_current_trust_key() {
+__SHELL_PRELUDE__
+  local _gtr_config_file="$1"
+  local _gtr_hook_hash _gtr_repo_root
+  _gtr_hook_hash="$(__FUNC___hooks_current_content_hash "$_gtr_config_file" 2>/dev/null)" || return 1
+  _gtr_repo_root="$(__FUNC___hooks_repo_root "$_gtr_config_file" 2>/dev/null)" || return 1
+  printf '%s\n%s\n' "$_gtr_repo_root" "$_gtr_hook_hash" | shasum -a 256 | cut -d' ' -f1
+}
+
+__FUNC___hooks_marker_matches_config() {
+__SHELL_PRELUDE__
+  local _gtr_trust_path="$1"
+  local _gtr_config_file="$2"
+  local _gtr_marker _gtr_canonical_config
+  [ -f "$_gtr_trust_path" ] || return 1
+  _gtr_marker="$(cat "$_gtr_trust_path" 2>/dev/null)" || return 1
+  _gtr_canonical_config="$(__FUNC___hooks_canonical_config_path "$_gtr_config_file" 2>/dev/null)" || return 1
+  [ "$_gtr_marker" = "$_gtr_canonical_config" ]
+}
+
+__FUNC___hooks_are_trusted() {
+__SHELL_PRELUDE__
+  local _gtr_config_file="$1"
+  local _gtr_trust_dir="$2"
+  local _gtr_trust_key
+  _gtr_trust_key="$(__FUNC___hooks_current_trust_key "$_gtr_config_file" 2>/dev/null)" || return 1
+  __FUNC___hooks_marker_matches_config "$_gtr_trust_dir/$_gtr_trust_key" "$_gtr_config_file"
+}
+EOF
+)
+
+  printf '%s\n' "${template//__SHELL_PRELUDE__/$shell_prelude}"
+}
+
+_init_emit_fish_trust_helpers() {
+  cat <<'FISH'
+function __FUNC___gtrconfig_path
+  set -l _gtr_git_common_dir (git rev-parse --git-common-dir 2>/dev/null)
+  test -n "$_gtr_git_common_dir"; or return 1
+
+  if test "$_gtr_git_common_dir" = ".git"
+    set -l _gtr_repo_root (git rev-parse --show-toplevel 2>/dev/null)
+    test -n "$_gtr_repo_root"; or return 1
+    printf '%s/.gtrconfig\n' "$_gtr_repo_root"
+  else
+    printf '%s/.gtrconfig\n' (string replace -r '/\.git$' '' -- "$_gtr_git_common_dir")
+  end
+end
+
+function __FUNC___hooks_current_content_hash
+  set -l _gtr_config_file "$argv[1]"
+  set -l _gtr_hook_defs (git config -f "$_gtr_config_file" --get-regexp '^hooks\.|^defaults\.editor$|^defaults\.ai$' 2>/dev/null | shasum -a 256 | cut -d' ' -f1)
+  test $pipestatus[1] -eq 0; or return 1
+  test -n "$_gtr_hook_defs"; or return 1
+  printf '%s\n' "$_gtr_hook_defs"
+end
+
+function __FUNC___hooks_repo_root
+  set -l _gtr_config_file "$argv[1]"
+  command sh -c 'cd "$1" 2>/dev/null && pwd -P' sh (dirname "$_gtr_config_file")
+end
+
+function __FUNC___hooks_canonical_config_path
+  set -l _gtr_config_file "$argv[1]"
+  set -l _gtr_repo_root (__FUNC___hooks_repo_root "$_gtr_config_file" 2>/dev/null)
+  test -n "$_gtr_repo_root"; or return 1
+  printf '%s/%s\n' "$_gtr_repo_root" (basename "$_gtr_config_file")
+end
+
+function __FUNC___hooks_current_trust_key
+  set -l _gtr_config_file "$argv[1]"
+  set -l _gtr_hook_hash (__FUNC___hooks_current_content_hash "$_gtr_config_file" 2>/dev/null)
+  test -n "$_gtr_hook_hash"; or return 1
+  set -l _gtr_repo_root (__FUNC___hooks_repo_root "$_gtr_config_file" 2>/dev/null)
+  test -n "$_gtr_repo_root"; or return 1
+  printf '%s\n%s\n' "$_gtr_repo_root" "$_gtr_hook_hash" | shasum -a 256 | cut -d' ' -f1
+end
+
+function __FUNC___hooks_marker_matches_config
+  set -l _gtr_trust_path "$argv[1]"
+  set -l _gtr_config_file "$argv[2]"
+  test -f "$_gtr_trust_path"; or return 1
+  set -l _gtr_marker (cat "$_gtr_trust_path" 2>/dev/null)
+  set -l _gtr_canonical_config (__FUNC___hooks_canonical_config_path "$_gtr_config_file" 2>/dev/null)
+  test "$_gtr_marker" = "$_gtr_canonical_config"
+end
+
+function __FUNC___hooks_are_trusted
+  set -l _gtr_config_file "$argv[1]"
+  set -l _gtr_trust_dir "$argv[2]"
+  set -l _gtr_trust_key (__FUNC___hooks_current_trust_key "$_gtr_config_file" 2>/dev/null)
+  test -n "$_gtr_trust_key"; or return 1
+  __FUNC___hooks_marker_matches_config "$_gtr_trust_dir/$_gtr_trust_key" "$_gtr_config_file"
+end
+FISH
+}
+
 _init_bash() {
   cat <<'BASH'
 # worktree-cli shell integration (cached to ~/.cache/gtr/)
 # Setup: see worktree-cli help init
-
+BASH
+  _init_emit_posix_trust_helpers ""
+  cat <<'BASH'
 __FUNC___run_post_cd_hooks() {
   local dir="$1"
+  local _gtr_trust_dir="${XDG_CONFIG_HOME:-$HOME/.config}/gtr/trusted"
 
   cd "$dir" && {
     local _gtr_hooks _gtr_hook _gtr_seen _gtr_config_file
@@ -4350,16 +6148,21 @@ __FUNC___run_post_cd_hooks() {
     _gtr_seen=""
     # Read from git config (local > global > system)
     _gtr_hooks="$(git config --get-all gtr.hook.postCd 2>/dev/null)" || true
-    # Read from .gtrconfig if it exists
-    _gtr_config_file="$(git rev-parse --show-toplevel 2>/dev/null)/.gtrconfig"
+    # Read from .gtrconfig if it exists — only if trusted
+    _gtr_config_file="$(__FUNC___gtrconfig_path 2>/dev/null)" || true
     if [ -f "$_gtr_config_file" ]; then
       local _gtr_file_hooks
       _gtr_file_hooks="$(git config -f "$_gtr_config_file" --get-all hooks.postCd 2>/dev/null)" || true
       if [ -n "$_gtr_file_hooks" ]; then
-        if [ -n "$_gtr_hooks" ]; then
-          _gtr_hooks="$_gtr_hooks"$'\n'"$_gtr_file_hooks"
+        # Verify trust before including .gtrconfig hooks
+        if __FUNC___hooks_are_trusted "$_gtr_config_file" "$_gtr_trust_dir"; then
+          if [ -n "$_gtr_hooks" ]; then
+            _gtr_hooks="$_gtr_hooks"$'\n'"$_gtr_file_hooks"
+          else
+            _gtr_hooks="$_gtr_file_hooks"
+          fi
         else
-          _gtr_hooks="$_gtr_file_hooks"
+          echo "__FUNC__: Untrusted .gtrconfig hooks skipped — run 'worktree-cli trust' to approve" >&2
         fi
       fi
     fi
@@ -4373,7 +6176,7 @@ __FUNC___run_post_cd_hooks() {
         [ -z "$_gtr_hook" ] && continue
         case "$_gtr_seen" in *"|$_gtr_hook|"*) continue ;; esac
         _gtr_seen="$_gtr_seen|$_gtr_hook|"
-        eval "$_gtr_hook" || echo "__FUNC__: postCd hook failed: $_gtr_hook" >&2
+        eval "$_gtr_hook" </dev/null || echo "__FUNC__: postCd hook failed: $_gtr_hook" >&2
       done <<< "$_gtr_hooks"
       unset WORKTREE_PATH REPO_ROOT BRANCH
     fi
@@ -4434,21 +6237,21 @@ __FUNC__() {
       dir="$(command worktree-cli go "$@")" || return $?
     fi
     __FUNC___run_post_cd_hooks "$dir"
-  elif [ "$#" -gt 0 ] && [ "$1" = "new" ]; then
-    local -a _gtr_original_args=("$@") _gtr_new_args=()
-    local _gtr_arg _gtr_new_cd=0 _gtr_before_paths _gtr_after_paths
+  elif [ "$#" -gt 0 ] && { [ "$1" = "new" ] || [ "$1" = "pr" ]; }; then
+    local -a _gtr_original_args=("$@") _gtr_command_args=()
+    local _gtr_command="$1" _gtr_arg _gtr_cd=0 _gtr_before_paths _gtr_after_paths
     local _gtr_path _gtr_new_dir="" _gtr_new_count=0 _gtr_status
     shift
     for _gtr_arg in "$@"; do
       if [ "$_gtr_arg" = "--cd" ]; then
-        _gtr_new_cd=1
+        _gtr_cd=1
       else
-        _gtr_new_args+=("$_gtr_arg")
+        _gtr_command_args+=("$_gtr_arg")
       fi
     done
-    if [ "$_gtr_new_cd" -eq 1 ]; then
+    if [ "$_gtr_cd" -eq 1 ]; then
       _gtr_before_paths="$(command git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
-      command worktree-cli new "${_gtr_new_args[@]}"
+      command worktree-cli "$_gtr_command" "${_gtr_command_args[@]}"
       _gtr_status=$?
       [ "$_gtr_status" -ne 0 ] && return "$_gtr_status"
       _gtr_after_paths="$(command git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
@@ -4476,30 +6279,36 @@ __FUNC__() {
 }
 
 # Completion for __FUNC__ wrapper
+___FUNC___delegate_completion() {
+  local _gtr_wrapper_prefix="__FUNC__ "
+  local _gtr_delegate_prefix="worktree-cli "
+  COMP_WORDS=(worktree-cli "${COMP_WORDS[@]:1}")
+  (( COMP_CWORD += 1 ))
+  COMP_LINE="$_gtr_delegate_prefix${COMP_LINE#$_gtr_wrapper_prefix}"
+  (( COMP_POINT += ${#_gtr_delegate_prefix} - ${#_gtr_wrapper_prefix} ))
+  _git_gtr
+}
+
 ___FUNC___completion() {
   local cur
   cur="${COMP_WORDS[COMP_CWORD]}"
 
   if [ "$COMP_CWORD" -eq 1 ]; then
     # First argument: cd + all worktree-cli subcommands
-    COMPREPLY=($(compgen -W "cd new go run copy editor ai rm mv rename ls list clean doctor adapter config completion init help version" -- "$cur"))
+    COMPREPLY=($(compgen -W "cd new pr go run copy editor ai rm mv rename ls list clean doctor adapter config completion init trust help version" -- "$cur"))
   elif [ "${COMP_WORDS[1]}" = "cd" ] && [ "$COMP_CWORD" -eq 2 ]; then
     # Worktree names for cd
     local worktrees
     worktrees="1 $(worktree-cli list --porcelain 2>/dev/null | cut -f2 | tr '\n' ' ')"
     COMPREPLY=($(compgen -W "$worktrees" -- "$cur"))
-  elif [ "${COMP_WORDS[1]}" = "new" ] && [[ "$cur" == -* ]]; then
+  elif { [ "${COMP_WORDS[1]}" = "new" ] || [ "${COMP_WORDS[1]}" = "pr" ]; } && [[ "$cur" == -* ]]; then
     if type _git_gtr &>/dev/null; then
-      COMP_WORDS=(worktree-cli "${COMP_WORDS[@]:1}")
-      (( COMP_CWORD += 1 ))
-      _git_gtr
+      ___FUNC___delegate_completion
     fi
     COMPREPLY+=($(compgen -W "--cd" -- "$cur"))
   elif type _git_gtr &>/dev/null; then
     # Delegate to worktree-cli completions (adjust words to match expected format)
-    COMP_WORDS=(worktree-cli "${COMP_WORDS[@]:1}")
-    (( COMP_CWORD += 1 ))
-    _git_gtr
+    ___FUNC___delegate_completion
   fi
 }
 complete -F ___FUNC___completion __FUNC__
@@ -4510,10 +6319,13 @@ _init_zsh() {
   cat <<'ZSH'
 # worktree-cli shell integration (cached to ~/.cache/gtr/)
 # Setup: see worktree-cli help init
-
+ZSH
+  _init_emit_posix_trust_helpers "  emulate -L zsh"
+  cat <<'ZSH'
 __FUNC___run_post_cd_hooks() {
   emulate -L zsh
   local dir="$1"
+  local _gtr_trust_dir="${XDG_CONFIG_HOME:-$HOME/.config}/gtr/trusted"
 
   cd "$dir" && {
     local _gtr_hooks _gtr_hook _gtr_seen _gtr_config_file
@@ -4521,16 +6333,21 @@ __FUNC___run_post_cd_hooks() {
     _gtr_seen=""
     # Read from git config (local > global > system)
     _gtr_hooks="$(git config --get-all gtr.hook.postCd 2>/dev/null)" || true
-    # Read from .gtrconfig if it exists
-    _gtr_config_file="$(git rev-parse --show-toplevel 2>/dev/null)/.gtrconfig"
+    # Read from .gtrconfig if it exists — only if trusted
+    _gtr_config_file="$(__FUNC___gtrconfig_path 2>/dev/null)" || true
     if [ -f "$_gtr_config_file" ]; then
       local _gtr_file_hooks
       _gtr_file_hooks="$(git config -f "$_gtr_config_file" --get-all hooks.postCd 2>/dev/null)" || true
       if [ -n "$_gtr_file_hooks" ]; then
-        if [ -n "$_gtr_hooks" ]; then
-          _gtr_hooks="$_gtr_hooks"$'\n'"$_gtr_file_hooks"
+        # Verify trust before including .gtrconfig hooks
+        if __FUNC___hooks_are_trusted "$_gtr_config_file" "$_gtr_trust_dir"; then
+          if [ -n "$_gtr_hooks" ]; then
+            _gtr_hooks="$_gtr_hooks"$'\n'"$_gtr_file_hooks"
+          else
+            _gtr_hooks="$_gtr_file_hooks"
+          fi
         else
-          _gtr_hooks="$_gtr_file_hooks"
+          echo "__FUNC__: Untrusted .gtrconfig hooks skipped — run 'worktree-cli trust' to approve" >&2
         fi
       fi
     fi
@@ -4544,7 +6361,7 @@ __FUNC___run_post_cd_hooks() {
         [ -z "$_gtr_hook" ] && continue
         case "$_gtr_seen" in *"|$_gtr_hook|"*) continue ;; esac
         _gtr_seen="$_gtr_seen|$_gtr_hook|"
-        eval "$_gtr_hook" || echo "__FUNC__: postCd hook failed: $_gtr_hook" >&2
+        eval "$_gtr_hook" </dev/null || echo "__FUNC__: postCd hook failed: $_gtr_hook" >&2
       done <<< "$_gtr_hooks"
       unset WORKTREE_PATH REPO_ROOT BRANCH
     fi
@@ -4606,23 +6423,23 @@ __FUNC__() {
       dir="$(command worktree-cli go "$@")" || return $?
     fi
     __FUNC___run_post_cd_hooks "$dir"
-  elif [ "$#" -gt 0 ] && [ "$1" = "new" ]; then
-    local -a _gtr_original_args _gtr_new_args
-    local _gtr_arg _gtr_new_cd=0 _gtr_before_paths _gtr_after_paths
+  elif [ "$#" -gt 0 ] && { [ "$1" = "new" ] || [ "$1" = "pr" ]; }; then
+    local -a _gtr_original_args _gtr_command_args
+    local _gtr_command="$1" _gtr_arg _gtr_cd=0 _gtr_before_paths _gtr_after_paths
     local _gtr_path _gtr_new_dir="" _gtr_new_count=0 _gtr_status
     _gtr_original_args=("$@")
-    _gtr_new_args=()
+    _gtr_command_args=()
     shift
     for _gtr_arg in "$@"; do
       if [ "$_gtr_arg" = "--cd" ]; then
-        _gtr_new_cd=1
+        _gtr_cd=1
       else
-        _gtr_new_args+=("$_gtr_arg")
+        _gtr_command_args+=("$_gtr_arg")
       fi
     done
-    if [ "$_gtr_new_cd" -eq 1 ]; then
+    if [ "$_gtr_cd" -eq 1 ]; then
       _gtr_before_paths="$(command git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
-      command worktree-cli new "${_gtr_new_args[@]}"
+      command worktree-cli "$_gtr_command" "${_gtr_command_args[@]}"
       _gtr_status=$?
       [ "$_gtr_status" -ne 0 ] && return "$_gtr_status"
       _gtr_after_paths="$(command git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
@@ -4670,7 +6487,7 @@ ___FUNC___completion() {
     _worktree-cli
   fi
 
-  if [[ "${words[2]}" == "new" && "$current_word" == -* ]]; then
+  if [[ "${words[2]}" == (new|pr) && "$current_word" == -* ]]; then
     compadd -- --cd
   fi
 
@@ -4689,20 +6506,34 @@ _init_fish() {
 # worktree-cli shell integration
 # Add to ~/.config/fish/config.fish:
 #   worktree-cli init fish | source
-
+FISH
+  _init_emit_fish_trust_helpers
+  cat <<'FISH'
 function __FUNC___run_post_cd_hooks
   set -l dir "$argv[1]"
+  set -l _gtr_trust_dir "$HOME/.config/gtr/trusted"
+  if set -q XDG_CONFIG_HOME
+    set _gtr_trust_dir "$XDG_CONFIG_HOME/gtr/trusted"
+  end
   cd $dir
   and begin
     set -l _gtr_hooks
     set -l _gtr_seen
     # Read from git config (local > global > system)
     set -l _gtr_git_hooks (git config --get-all gtr.hook.postCd 2>/dev/null)
-    # Read from .gtrconfig if it exists
-    set -l _gtr_config_file (git rev-parse --show-toplevel 2>/dev/null)"/.gtrconfig"
+    # Read from .gtrconfig if it exists — only if trusted
+    set -l _gtr_config_file (__FUNC___gtrconfig_path 2>/dev/null)
     set -l _gtr_file_hooks
     if test -f "$_gtr_config_file"
-      set _gtr_file_hooks (git config -f "$_gtr_config_file" --get-all hooks.postCd 2>/dev/null)
+      set -l _gtr_candidate_hooks (git config -f "$_gtr_config_file" --get-all hooks.postCd 2>/dev/null)
+      if test (count $_gtr_candidate_hooks) -gt 0
+        # Verify trust before including .gtrconfig hooks
+        if __FUNC___hooks_are_trusted "$_gtr_config_file" "$_gtr_trust_dir"
+          set _gtr_file_hooks $_gtr_candidate_hooks
+        else
+          echo "__FUNC__: Untrusted .gtrconfig hooks skipped — run 'worktree-cli trust' to approve" >&2
+        end
+      end
     end
     # Merge and deduplicate
     set _gtr_hooks $_gtr_git_hooks $_gtr_file_hooks
@@ -4750,12 +6581,14 @@ function __FUNC__
       # --expect gives two lines: key (index 1) and selection (index 2)
       # Fish collapses empty lines in command substitution, so when Enter
       # is pressed the empty key line disappears and count drops to 1.
+      set -l _gtr_key
+      set -l _gtr_line
       if test (count $_gtr_selection) -eq 1
-        set -l _gtr_key ""
-        set -l _gtr_line "$_gtr_selection[1]"
+        set _gtr_key ""
+        set _gtr_line "$_gtr_selection[1]"
       else
-        set -l _gtr_key "$_gtr_selection[1]"
-        set -l _gtr_line "$_gtr_selection[2]"
+        set _gtr_key "$_gtr_selection[1]"
+        set _gtr_line "$_gtr_selection[2]"
       end
       if test "$_gtr_key" = "ctrl-n"
         read -P "Branch name: " _gtr_branch
@@ -4782,19 +6615,20 @@ function __FUNC__
       or return $status
     end
     __FUNC___run_post_cd_hooks "$dir"
-  else if test (count $argv) -gt 0; and test "$argv[1]" = "new"
-    set -l _gtr_new_cd 0
-    set -l _gtr_new_args
+  else if test (count $argv) -gt 0; and contains -- "$argv[1]" new pr
+    set -l _gtr_command "$argv[1]"
+    set -l _gtr_cd 0
+    set -l _gtr_command_args
     for _gtr_arg in $argv[2..-1]
       if test "$_gtr_arg" = "--cd"
-        set _gtr_new_cd 1
+        set _gtr_cd 1
       else
-        set -a _gtr_new_args "$_gtr_arg"
+        set -a _gtr_command_args "$_gtr_arg"
       end
     end
-    if test "$_gtr_new_cd" = "1"
+    if test "$_gtr_cd" = "1"
       set -l _gtr_before_paths (command git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
-      command worktree-cli new $_gtr_new_args
+      command worktree-cli $_gtr_command $_gtr_command_args
       set -l _gtr_status $status
       test $_gtr_status -ne 0; and return $_gtr_status
       set -l _gtr_after_paths (command git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
@@ -4838,6 +6672,7 @@ end
 # Subcommands (cd + all worktree-cli commands)
 complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a cd -d 'Change directory to worktree'
 complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a new -d 'Create a new worktree'
+complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a pr -d 'Create a pull request worktree'
 complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a go -d 'Navigate to worktree'
 complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a run -d 'Execute command in worktree'
 complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a copy -d 'Copy files between worktrees'
@@ -4854,12 +6689,13 @@ complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a adapter -d 'List avai
 complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a config -d 'Manage configuration'
 complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a completion -d 'Generate shell completions'
 complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a init -d 'Generate shell integration'
+complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a trust -d 'Trust .gtrconfig commands'
 complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a version -d 'Show version'
 complete -f -c __FUNC__ -n '___FUNC___needs_subcommand' -a help -d 'Show help'
 
 # Worktree name completions for cd
 complete -f -c __FUNC__ -n '___FUNC___using_subcommand cd' -a '(echo 1; worktree-cli list --porcelain 2>/dev/null | cut -f2)'
-complete -f -c __FUNC__ -n '___FUNC___using_subcommand new' -l cd -d 'Create and cd into the new worktree'
+complete -f -c __FUNC__ -n '___FUNC___using_subcommand new pr' -l cd -d 'Create and cd into the new worktree'
 FISH
 }
 
@@ -4874,28 +6710,55 @@ cmd_list() {
 
   resolve_repo_context || exit 1
 
-  local repo_root="$_ctx_repo_root" base_dir="$_ctx_base_dir" prefix="$_ctx_prefix"
+  local repo_root="$_ctx_repo_root"
+  local records
+  records=$(list_worktree_records "$repo_root")
 
   # Machine-readable output (porcelain)
   if [ "$porcelain" -eq 1 ]; then
     # Output: path<tab>branch<tab>status
-    local branch status
-    branch=$(current_branch "$repo_root")
-    status=$(worktree_status "$repo_root")
-    printf "%s\t%s\t%s\n" "$repo_root" "$branch" "$status"
+    local is_main="" path="" branch="" status="" linked_rows="" line
+    while IFS= read -r line; do
+      case "$line" in
+        "")
+          [ -z "$path" ] && continue
+          if [ "$is_main" = "1" ]; then
+            printf "%s\t%s\t%s\n" "$path" "$branch" "$status"
+          else
+            linked_rows="${linked_rows}${path}"$'\t'"${branch}"$'\t'"${status}"$'\n'
+          fi
+          is_main=""
+          path=""
+          branch=""
+          status=""
+          ;;
+        "is_main "*)
+          is_main="${line#is_main }"
+          ;;
+        "path "*)
+          path=$(_tsv_unescape_field "${line#path }")
+          ;;
+        "branch "*)
+          branch=$(_tsv_unescape_field "${line#branch }")
+          ;;
+        "status "*)
+          status="${line#status }"
+          ;;
+      esac
+    done <<EOF
+$records
+EOF
 
-    if [ -d "$base_dir" ]; then
-      # Find all worktree directories and output: path<tab>branch<tab>status
-      # Exclude the base directory itself to avoid matching when prefix is empty
-      find "$base_dir" -maxdepth 1 -type d -name "${prefix}*" 2>/dev/null | while IFS= read -r dir; do
-        # Skip the base directory itself
-        [ "$dir" = "$base_dir" ] && continue
-        local branch status
-        branch=$(current_branch "$dir")
-        [ -z "$branch" ] && branch="(detached)"
-        status=$(worktree_status "$dir")
-        printf "%s\t%s\t%s\n" "$dir" "$branch" "$status"
-      done | LC_ALL=C sort -k2,2
+    if [ -n "$path" ]; then
+      if [ "$is_main" = "1" ]; then
+        printf "%s\t%s\t%s\n" "$path" "$branch" "$status"
+      else
+        linked_rows="${linked_rows}${path}"$'\t'"${branch}"$'\t'"${status}"$'\n'
+      fi
+    fi
+
+    if [ -n "$linked_rows" ]; then
+      printf "%s" "$linked_rows" | LC_ALL=C sort -t "$(printf '\t')" -k2,2 -k1,1
     fi
     return 0
   fi
@@ -4906,27 +6769,478 @@ cmd_list() {
   printf "%-30s %s\n" "BRANCH" "PATH"
   printf "%-30s %s\n" "------" "----"
 
-  # Always show repo root first
-  local branch
-  branch=$(current_branch "$repo_root")
-  printf "%-30s %s\n" "$branch [main repo]" "$repo_root"
+  local is_main="" path="" branch="" status="" linked_rows="" line
+  while IFS= read -r line; do
+    case "$line" in
+      "")
+        [ -z "$path" ] && continue
+        if [ "$is_main" = "1" ]; then
+          printf "%-30s %s\n" "$branch [main repo]" "$path"
+        else
+          linked_rows="${linked_rows}${branch}"$'\t'"${path}"$'\n'
+        fi
+        is_main=""
+        path=""
+        branch=""
+        status=""
+        ;;
+      "is_main "*)
+        is_main="${line#is_main }"
+        ;;
+      "path "*)
+        path=$(_tsv_unescape_field "${line#path }")
+        ;;
+      "branch "*)
+        branch=$(_tsv_unescape_field "${line#branch }")
+        ;;
+      "status "*)
+        status="${line#status }"
+        ;;
+    esac
+  done <<EOF
+$records
+EOF
 
-  # Show worktrees sorted by branch name
-  if [ -d "$base_dir" ]; then
-    find "$base_dir" -maxdepth 1 -type d -name "${prefix}*" 2>/dev/null | while IFS= read -r dir; do
-      # Skip the base directory itself
-      [ "$dir" = "$base_dir" ] && continue
-      local branch
-      branch=$(current_branch "$dir")
-      [ -z "$branch" ] && branch="(detached)"
-      printf "%-30s %s\n" "$branch" "$dir"
-    done | LC_ALL=C sort -k1,1
+  if [ -n "$path" ]; then
+    if [ "$is_main" = "1" ]; then
+      printf "%-30s %s\n" "$branch [main repo]" "$path"
+    else
+      linked_rows="${linked_rows}${branch}"$'\t'"${path}"$'\n'
+    fi
+  fi
+
+  if [ -n "$linked_rows" ]; then
+    printf "%s" "$linked_rows" | LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k2,2 | while IFS=$'\t' read -r branch path; do
+      [ -z "$path" ] && continue
+      printf "%-30s %s\n" "$branch" "$path"
+    done
   fi
 
   echo ""
   echo ""
   echo "Tip: Use 'worktree-cli list --porcelain' for machine-readable output"
 }
+
+# --- lib/commands/pr.sh ---
+
+# Pull request command
+# Creates a worktree for a GitHub pull request, similar to gh pr checkout.
+# shellcheck disable=SC2154  # _arg_* _pa_* set by parse_args, _ctx_* set by resolve_*
+
+declare _ctx_pr_number _ctx_pr_head_ref _ctx_pr_head_owner _ctx_pr_head_repo _ctx_pr_url
+declare _ctx_pr_maintainer_can_modify _ctx_pr_is_cross_repository
+
+_pr_resolve() {
+  local selector="$1" repo_arg="$2"
+
+  if ! command -v gh >/dev/null 2>&1; then
+    log_error "gh is required for 'worktree-cli pr'"
+    log_info "Install GitHub CLI: https://cli.github.com/"
+    return 1
+  fi
+
+  local output gh_stderr err_file
+  local json_fields="number,headRefName,headRepositoryOwner,headRepository,url,maintainerCanModify,isCrossRepository"
+  local template='{{.number}}{{"\t"}}{{.headRefName}}{{"\t"}}{{.headRepositoryOwner.login}}{{"\t"}}{{.headRepository.name}}{{"\t"}}{{.url}}{{"\t"}}{{.maintainerCanModify}}{{"\t"}}{{.isCrossRepository}}'
+  err_file=$(mktemp "${TMPDIR:-/tmp}/gtr-gh.XXXXXX") || {
+    log_error "Could not create temporary file for gh output"
+    return 1
+  }
+
+  if [ -n "$repo_arg" ]; then
+    output=$(gh pr view "$selector" --repo "$repo_arg" --json "$json_fields" --template "$template" 2>"$err_file") || {
+      gh_stderr=$(cat "$err_file" 2>/dev/null || true)
+      rm -f "$err_file"
+      log_error "Could not resolve pull request: $selector"
+      [ -n "$gh_stderr" ] && log_info "$gh_stderr"
+      return 1
+    }
+  else
+    output=$(gh pr view "$selector" --json "$json_fields" --template "$template" 2>"$err_file") || {
+      gh_stderr=$(cat "$err_file" 2>/dev/null || true)
+      rm -f "$err_file"
+      log_error "Could not resolve pull request: $selector"
+      [ -n "$gh_stderr" ] && log_info "$gh_stderr"
+      return 1
+    }
+  fi
+  rm -f "$err_file"
+
+  local old_ifs="$IFS"
+  IFS="$(printf '\t')"
+  read -r _ctx_pr_number _ctx_pr_head_ref _ctx_pr_head_owner _ctx_pr_head_repo _ctx_pr_url _ctx_pr_maintainer_can_modify _ctx_pr_is_cross_repository <<EOF
+$output
+EOF
+  IFS="$old_ifs"
+
+  if [ -z "$_ctx_pr_number" ]; then
+    log_error "Could not read pull request number from gh output"
+    return 1
+  fi
+}
+
+_pr_gh_supports_worktree() {
+  gh pr checkout --help 2>&1 | grep -q -- '--worktree'
+}
+
+_pr_url_with_git_suffix() {
+  local repo_url="$1"
+  case "$repo_url" in
+    *.git) printf "%s" "$repo_url" ;;
+    *) printf "%s.git" "$repo_url" ;;
+  esac
+}
+
+_pr_base_repo_url() {
+  local pr_url="$1"
+
+  [ -z "$pr_url" ] && return 1
+  case "$pr_url" in
+    */pull/*) _pr_url_with_git_suffix "${pr_url%%/pull/*}" ;;
+    *) return 1 ;;
+  esac
+}
+
+_pr_head_repo_url() {
+  local pr_url="$1" head_owner="$2" head_repo="$3"
+
+  [ -z "$pr_url" ] && return 1
+  [ -z "$head_owner" ] && return 1
+  [ -z "$head_repo" ] && return 1
+
+  case "$head_owner" in
+    "<no value>"|"null") return 1 ;;
+  esac
+  case "$head_repo" in
+    "<no value>"|"null") return 1 ;;
+  esac
+
+  local host_url="$pr_url"
+  host_url="${host_url%%/pull/*}"
+  host_url="${host_url%/*/*}"
+  _pr_url_with_git_suffix "$host_url/$head_owner/$head_repo"
+}
+
+_pr_normalize_repo_url() {
+  local repo_url="$1"
+  repo_url="${repo_url%/}"
+  repo_url="${repo_url%.git}"
+
+  case "$repo_url" in
+    git@*:*)
+      repo_url="${repo_url#git@}"
+      repo_url="${repo_url/:/\/}"
+      ;;
+    *://*)
+      repo_url="${repo_url#*://}"
+      repo_url="${repo_url#*@}"
+      ;;
+  esac
+
+  printf "%s" "$repo_url"
+}
+
+_pr_remote_for_url() {
+  local repo_url="$1"
+  local wanted
+  wanted=$(_pr_normalize_repo_url "$repo_url")
+
+  local remote_name remote_url remote_norm
+  while IFS= read -r remote_name; do
+    [ -z "$remote_name" ] && continue
+    remote_url=$(git config --get "remote.$remote_name.url" 2>/dev/null) || continue
+    remote_norm=$(_pr_normalize_repo_url "$remote_url")
+    if [ "$remote_norm" = "$wanted" ]; then
+      printf "%s" "$remote_name"
+      return 0
+    fi
+  done <<EOF
+$(git remote 2>/dev/null)
+EOF
+
+  return 1
+}
+
+_pr_repo_url_for_gh_protocol() {
+  local repo_url="$1"
+
+  case "$repo_url" in
+    http://*|https://*) ;;
+    *)
+      printf "%s" "$repo_url"
+      return 0
+      ;;
+  esac
+
+  local host path protocol
+  host="${repo_url#*://}"
+  host="${host%%/*}"
+  path="${repo_url#*://}"
+  path="${path#*/}"
+  protocol=$(gh config get git_protocol --host "$host" 2>/dev/null) || protocol=""
+
+  if [ "$protocol" = "ssh" ]; then
+    printf "git@%s:%s" "$host" "$path"
+  else
+    printf "%s" "$repo_url"
+  fi
+}
+
+_pr_preferred_repo_source() {
+  local repo_url="$1" remote_name
+  remote_name=$(_pr_remote_for_url "$repo_url") || remote_name=""
+  if [ -n "$remote_name" ]; then
+    printf "%s" "$remote_name"
+  else
+    _pr_repo_url_for_gh_protocol "$repo_url"
+  fi
+}
+
+_pr_configure_base_remote_for_gh() {
+  local pr_number="$1" base_repo_url="$2"
+
+  [ -z "$base_repo_url" ] && return 0
+
+  local remote_name
+  remote_name=$(_pr_remote_for_url "$base_repo_url") || remote_name=""
+
+  if [ -z "$remote_name" ]; then
+    local candidate="gtr-pr-$pr_number-base" suffix=1
+    remote_name="$candidate"
+    while git remote get-url "$remote_name" >/dev/null 2>&1; do
+      remote_name="$candidate-$suffix"
+      suffix=$((suffix + 1))
+    done
+    local preferred_url
+    preferred_url=$(_pr_repo_url_for_gh_protocol "$base_repo_url") || preferred_url="$base_repo_url"
+    git remote add "$remote_name" "$preferred_url" || return 1
+  fi
+
+  git config "remote.$remote_name.gh-resolved" base
+}
+
+_pr_config_set() {
+  local branch_name="$1" key="$2" value="$3" preserve_existing="$4"
+  local config_key="branch.$branch_name.$key"
+
+  if [ "$preserve_existing" -eq 1 ] && git config --get "$config_key" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  git config "$config_key" "$value"
+}
+
+_pr_configure_branch_for_gh() {
+  local branch_name="$1" remote_source="$2" merge_ref="$3" push_source="$4" preserve_existing="${5:-0}"
+
+  [ -z "$remote_source" ] && return 0
+  [ -z "$merge_ref" ] && return 0
+
+  _pr_config_set "$branch_name" remote "$remote_source" "$preserve_existing" || return 1
+  if [ -n "$push_source" ]; then
+    _pr_config_set "$branch_name" pushRemote "$push_source" "$preserve_existing" || return 1
+  fi
+  _pr_config_set "$branch_name" merge "$merge_ref" "$preserve_existing" || return 1
+}
+
+_pr_branch_is_checked_out() {
+  local branch_name="$1"
+  local line
+
+  while IFS= read -r line; do
+    case "$line" in
+      "branch refs/heads/$branch_name") return 0 ;;
+    esac
+  done <<EOF
+$(git worktree list --porcelain 2>/dev/null)
+EOF
+
+  return 1
+}
+
+cmd_pr() {
+  local _spec
+  _spec="--branch|-b: value
+--repo|-R: value
+--remote: value
+--no-copy
+--no-hooks
+--yes
+--force
+--name: value
+--folder: value
+--editor|-e
+--ai|-a"
+  parse_args "$_spec" "$@"
+
+  local selector="${_pa_positional[0]:-}"
+  local branch_name="${_arg_branch:-}"
+  local repo_arg="${_arg_repo:-}"
+  local remote_arg="${_arg_remote:-}"
+  local remote="${remote_arg:-$(resolve_default_remote)}"
+  local skip_copy="${_arg_no_copy:-0}"
+  local skip_hooks="${_arg_no_hooks:-0}"
+  local yes_mode="${_arg_yes:-0}"
+  local force="${_arg_force:-0}"
+  local custom_name="${_arg_name:-}"
+  local folder_override="${_arg_folder:-}"
+  local open_editor="${_arg_editor:-0}"
+  local start_ai="${_arg_ai:-0}"
+
+  if [ -z "$selector" ]; then
+    if [ "$yes_mode" -eq 1 ]; then
+      log_error "Pull request selector required in non-interactive mode"
+      exit 1
+    fi
+    selector=$(prompt_input "Enter pull request number, URL, or branch:")
+    if [ -z "$selector" ]; then
+      log_error "Pull request selector required"
+      exit 1
+    fi
+  fi
+
+  if [ -n "$folder_override" ] && [ -n "$custom_name" ]; then
+    log_error "--folder and --name cannot be used together"
+    exit 1
+  fi
+
+  if [ "$force" -eq 1 ] && [ -z "$custom_name" ] && [ -z "$folder_override" ]; then
+    log_error "--force requires --name or --folder to distinguish worktrees"
+    echo "Example: worktree-cli pr $selector --force --name review" >&2
+    echo "     or: worktree-cli pr $selector --force --folder pr-review" >&2
+    exit 1
+  fi
+
+  resolve_repo_context || exit 1
+  local repo_root="$_ctx_repo_root" base_dir="$_ctx_base_dir" prefix="$_ctx_prefix"
+
+  _pr_resolve "$selector" "$repo_arg" || exit 1
+  local pr_number="$_ctx_pr_number" pr_head_ref="$_ctx_pr_head_ref"
+  local pr_head_owner="$_ctx_pr_head_owner" pr_head_repo="$_ctx_pr_head_repo" pr_url="$_ctx_pr_url"
+  local maintainer_can_modify="$_ctx_pr_maintainer_can_modify" is_cross_repository="$_ctx_pr_is_cross_repository"
+  local head_repo_url base_repo_url fetch_source
+  head_repo_url=$(_pr_head_repo_url "$pr_url" "$pr_head_owner" "$pr_head_repo") || head_repo_url=""
+  base_repo_url=$(_pr_base_repo_url "$pr_url") || base_repo_url=""
+  if [ -n "$remote_arg" ]; then
+    fetch_source="$remote_arg"
+  elif [ -n "$base_repo_url" ]; then
+    fetch_source=$(_pr_preferred_repo_source "$base_repo_url") || fetch_source="$base_repo_url"
+  else
+    fetch_source="$remote"
+  fi
+  if [ -z "$branch_name" ]; then
+    branch_name="$pr_head_ref"
+    if [ -z "$branch_name" ]; then
+      branch_name="pr/$pr_number"
+    fi
+  fi
+
+  local folder_name
+  folder_name=$(_resolve_folder_name "$branch_name" "$custom_name" "$folder_override") || exit 1
+
+  local expected_worktree_path="$base_dir/${prefix}${folder_name}"
+  if [ -d "$expected_worktree_path" ]; then
+    log_error "Worktree $folder_name already exists at $expected_worktree_path"
+    exit 1
+  fi
+
+  log_step "Creating worktree: $folder_name"
+  echo "Location: $base_dir/${prefix}${folder_name}"
+  echo "Pull request: #$pr_number"
+  [ -n "$pr_head_ref" ] && echo "Head branch: $pr_head_ref"
+  echo "Local branch: $branch_name"
+
+  local worktree_path native_checkout=0
+  if [ -z "$remote_arg" ] && [ "$force" -eq 0 ] && _pr_gh_supports_worktree; then
+    local gh_checkout_args=(pr checkout "$selector" --worktree "$expected_worktree_path" --branch "$branch_name")
+    [ -n "$repo_arg" ] && gh_checkout_args+=(--repo "$repo_arg")
+    mkdir -p "$base_dir"
+    if ! gh "${gh_checkout_args[@]}"; then
+      log_error "Could not create pull request worktree with gh"
+      exit 1
+    fi
+    worktree_path="$expected_worktree_path"
+    native_checkout=1
+  else
+    log_step "Fetching pull request #$pr_number..."
+    if ! git fetch "$fetch_source" "refs/pull/$pr_number/head"; then
+      log_error "Could not fetch pull request #$pr_number from $fetch_source"
+      exit 1
+    fi
+
+    local track_mode="none" branch_preexisted=0
+    if git show-ref --verify --quiet "refs/heads/$branch_name"; then
+      branch_preexisted=1
+      local branch_oid fetch_oid
+      branch_oid=$(git rev-parse --verify "refs/heads/$branch_name^{commit}" 2>/dev/null) || branch_oid=""
+      fetch_oid=$(git rev-parse --verify "FETCH_HEAD^{commit}" 2>/dev/null) || fetch_oid=""
+      if [ -z "$branch_oid" ] || [ "$branch_oid" != "$fetch_oid" ]; then
+        log_error "Local branch $branch_name already exists and differs from pull request #$pr_number"
+        log_info "Use --branch <name> to choose a different local branch name"
+        exit 1
+      fi
+      track_mode="local"
+      if _pr_branch_is_checked_out "$branch_name"; then
+        log_warn "Local branch $branch_name is already checked out; using it without resetting"
+      fi
+    fi
+
+    if ! worktree_path=$(create_worktree "$base_dir" "$prefix" "$branch_name" "FETCH_HEAD" "$track_mode" "1" "$force" "$custom_name" "$folder_override" "$remote"); then
+      exit 1
+    fi
+  fi
+
+  if [ "$native_checkout" -eq 0 ]; then
+    if ! _pr_configure_base_remote_for_gh "$pr_number" "$base_repo_url"; then
+      log_warn "Could not configure base repository metadata for gh pr view"
+    fi
+
+    local branch_remote="$fetch_source" branch_merge_ref="refs/pull/$pr_number/head" branch_push_remote=""
+    local matching_head_remote=""
+    if [ -n "$head_repo_url" ]; then
+      matching_head_remote=$(_pr_remote_for_url "$head_repo_url") || matching_head_remote=""
+    fi
+    if [ -n "$matching_head_remote" ]; then
+      branch_remote="$matching_head_remote"
+      branch_push_remote="$matching_head_remote"
+      branch_merge_ref="refs/heads/$pr_head_ref"
+    elif [ "$is_cross_repository" != "true" ]; then
+      branch_push_remote="$fetch_source"
+      branch_merge_ref="refs/heads/$pr_head_ref"
+    elif [ "$maintainer_can_modify" = "true" ] && [ -n "$head_repo_url" ]; then
+      branch_remote=$(_pr_preferred_repo_source "$head_repo_url") || branch_remote="$head_repo_url"
+      branch_push_remote="$branch_remote"
+      branch_merge_ref="refs/heads/$pr_head_ref"
+    fi
+
+    if ! _pr_configure_branch_for_gh "$branch_name" "$branch_remote" "$branch_merge_ref" "$branch_push_remote" "$branch_preexisted"; then
+      log_warn "Could not configure branch metadata for gh pr view"
+    fi
+  fi
+
+  if [ "$skip_copy" -eq 0 ]; then
+    _post_create_copy "$repo_root" "$worktree_path"
+  fi
+
+  if [ "$skip_hooks" -eq 0 ]; then
+    run_hooks_in postCreate "$worktree_path" \
+      REPO_ROOT="$repo_root" \
+      WORKTREE_PATH="$worktree_path" \
+      BRANCH="$branch_name" \
+      PR_NUMBER="$pr_number" \
+      PR_HEAD_REF="$pr_head_ref"
+  fi
+
+  echo ""
+  log_info "Worktree created: $worktree_path"
+
+  [ "$open_editor" -eq 1 ] && { _auto_launch_editor "$worktree_path" || true; }
+  [ "$start_ai" -eq 1 ] && { _auto_launch_ai "$worktree_path" "$repo_root" "$branch_name" || true; }
+  if [ "$open_editor" -eq 0 ] && [ "$start_ai" -eq 0 ]; then
+    _post_create_next_steps "$branch_name" "$folder_name" "$folder_override" "$repo_root" "$base_dir" "$prefix"
+  fi
+}
+
 # --- lib/commands/remove.sh ---
 
 # Remove command
@@ -4943,6 +7257,7 @@ cmd_remove() {
   local delete_branch="${_arg_delete_branch:-0}"
   local yes_mode="${_arg_yes:-0}"
   local force="${_arg_force:-0}"
+  local had_failure=0
 
   resolve_repo_context || exit 1
 
@@ -4951,13 +7266,17 @@ cmd_remove() {
   for identifier in "${_pa_positional[@]}"; do
     # Resolve target branch
     local is_main worktree_path branch_name
-    resolve_worktree "$identifier" "$repo_root" "$base_dir" "$prefix" || continue
+    if ! resolve_worktree "$identifier" "$repo_root" "$base_dir" "$prefix"; then
+      had_failure=1
+      continue
+    fi
 
     is_main="$_ctx_is_main" worktree_path="$_ctx_worktree_path" branch_name="$_ctx_branch"
 
     # Cannot remove main repository
     if [ "$is_main" = "1" ]; then
       log_error "Cannot remove main repository"
+      had_failure=1
       continue
     fi
 
@@ -4970,6 +7289,7 @@ cmd_remove() {
       BRANCH="$branch_name"; then
       if [ "$force" -eq 0 ]; then
         log_error "Pre-remove hook failed for $branch_name. Use --force to skip hooks."
+        had_failure=1
         continue
       else
         log_warn "Pre-remove hook failed, continuing due to --force"
@@ -4978,6 +7298,7 @@ cmd_remove() {
 
     # Remove the worktree
     if ! remove_worktree "$worktree_path" "$force"; then
+      had_failure=1
       continue
     fi
 
@@ -5002,7 +7323,10 @@ cmd_remove() {
       log_warn "Post-remove hook failed for $branch_name"
     fi
   done
+
+  return "$had_failure"
 }
+
 # --- lib/commands/rename.sh ---
 
 # Rename command (rename worktree and branch)
@@ -5174,6 +7498,64 @@ cmd_run() {
   # Execute command in worktree directory (exit code propagates)
   (cd "$worktree_path" && "${run_args[@]}")
 }
+# --- lib/commands/trust.sh ---
+# Trust management for executable .gtrconfig commands
+
+cmd_trust() {
+  local config_file
+  config_file=$(_gtrconfig_path)
+
+  if [ -z "$config_file" ] || [ ! -f "$config_file" ]; then
+    log_info "No .gtrconfig file found in this repository"
+    return 0
+  fi
+
+  # Show all trusted command entries from .gtrconfig
+  local hook_content
+  hook_content=$(_hooks_read_definitions "$config_file") || true
+
+  if [ -z "$hook_content" ]; then
+    log_info "No hooks or executable defaults defined in $config_file"
+    return 0
+  fi
+
+  if _hooks_are_trusted "$config_file"; then
+    log_info "Executable commands in $config_file are already trusted"
+    log_info "Current trusted commands:"
+    printf '%s\n' "$hook_content" >&2
+    return 0
+  fi
+
+  local trust_path
+  trust_path=$(_hooks_reviewed_trust_path "$config_file" "$hook_content") || {
+    log_error "Failed to compute trust marker for $config_file"
+    return 1
+  }
+
+  log_warn "The following executable commands are defined in $config_file:"
+  echo "" >&2
+  printf '%s\n' "$hook_content" >&2
+  echo "" >&2
+  log_warn "These commands will execute on your machine during gtr operations."
+
+  if prompt_yes_no "Trust these commands?"; then
+    if _hooks_write_trust_marker "$trust_path" "$config_file"; then
+      local current_trust_path
+      current_trust_path=$(_hooks_current_trust_path "$config_file") || true
+      if [ -n "$current_trust_path" ] && [ "$current_trust_path" != "$trust_path" ]; then
+        log_warn "Executable commands changed during review; current commands remain untrusted"
+        return 1
+      fi
+      log_info "Executable commands marked as trusted"
+    else
+      log_error "Failed to mark executable commands as trusted"
+      return 1
+    fi
+  else
+    log_info "Executable commands remain untrusted and will not run from .gtrconfig"
+  fi
+}
+
 # ============================================================================
 # EMBEDDED ADAPTERS
 # ============================================================================
@@ -5188,9 +7570,14 @@ _gtr_load_editor_adapter_embedded() {
       }
       editor_open() {
         local path="$1"
+        local configured_args=("${GTR_EDITOR_CMD_ARGS[@]}")
         if ! editor_can_open; then
           log_error "Nano not found. Usually pre-installed on Unix systems."
           return 1
+        fi
+        if [ "${#configured_args[@]}" -gt 0 ]; then
+          (cd "$path" && nano "${configured_args[@]}")
+          return $?
         fi
         # Open nano in the directory (just cd there, nano doesn't open directories)
         log_info "Opening shell in $path (nano doesn't support directory mode)"
@@ -5239,6 +7626,7 @@ _gtr_load_ai_adapter_embedded() {
       ai_start() {
         local path="$1"
         shift
+        local configured_args=("${GTR_AI_CMD_ARGS[@]}")
         local claude_cmd
         claude_cmd="$(find_claude_executable)"
         if [ -z "$claude_cmd" ]; then
@@ -5250,32 +7638,37 @@ _gtr_load_ai_adapter_embedded() {
           log_error "Directory not found: $path"
           return 1
         fi
-        (cd "$path" && "$claude_cmd" "$@")
+        (cd "$path" && "$claude_cmd" "${configured_args[@]}" "$@")
       }
       return 0
       ;;
     cursor)
       ai_can_start() {
-        command -v cursor-agent >/dev/null 2>&1 || command -v cursor >/dev/null 2>&1
+        command -v agent >/dev/null 2>&1 \
+          || command -v cursor-agent >/dev/null 2>&1 \
+          || command -v cursor >/dev/null 2>&1
       }
       ai_start() {
         local path="$1"
         shift
+        local configured_args=("${GTR_AI_CMD_ARGS[@]}")
         if ! ai_can_start; then
-          log_error "Cursor not found. Install from https://cursor.com"
-          log_info "Make sure to enable the Cursor CLI/agent from the app"
+          log_error "Cursor agent not found. Install from https://cursor.com/docs/cli/installation"
+          log_info "Current releases use 'agent'; legacy 'cursor-agent' and 'cursor' commands are also supported"
           return 1
         fi
         if [ ! -d "$path" ]; then
           log_error "Directory not found: $path"
           return 1
         fi
-        # Try cursor-agent first, then fallback to cursor CLI commands
-        if command -v cursor-agent >/dev/null 2>&1; then
-          (cd "$path" && cursor-agent "$@")
+        # Prefer the current standalone CLI, then fall back to legacy commands.
+        if command -v agent >/dev/null 2>&1; then
+          (cd "$path" && agent "${configured_args[@]}" "$@")
+        elif command -v cursor-agent >/dev/null 2>&1; then
+          (cd "$path" && cursor-agent "${configured_args[@]}" "$@")
         elif command -v cursor >/dev/null 2>&1; then
           # Try various Cursor CLI patterns (implementation varies by version)
-          (cd "$path" && cursor cli "$@") 2>/dev/null || (cd "$path" && cursor "$@")
+          (cd "$path" && cursor cli "${configured_args[@]}" "$@") 2>/dev/null || (cd "$path" && cursor "${configured_args[@]}" "$@")
         fi
       }
       return 0
@@ -5388,6 +7781,9 @@ main() {
     new)
       cmd_create "$@"
       ;;
+    pr)
+      cmd_pr "$@"
+      ;;
     rm)
       cmd_remove "$@"
       ;;
@@ -5429,6 +7825,9 @@ main() {
       ;;
     init)
       cmd_init "$@"
+      ;;
+    trust)
+      cmd_trust "$@"
       ;;
     version|--version|-v)
       echo "worktree-cli version $GTR_VERSION"
@@ -5615,6 +8014,498 @@ cmd_doctor() {
 
   echo "[!] Found $issues issue(s)"
   return 1
+}
+
+# ============================================================================
+# FORK EXTENSIONS (extensions/standalone-extras.sh)
+# ============================================================================
+
+# Fork extensions (ain3sh/worktree-cli), appended to the standalone build after
+# all upstream code. Layers fork behavior over upstream functions by renaming
+# the upstream definition and redefining the public name:
+#
+#   new     dirty-change carryover into the new worktree, automatic
+#           --from-current, and worktree-setup repair + verify (--no-setup)
+#   go      PR-number shorthand: resolve an open PR to its head-branch worktree
+#   break / repair / verify / setup
+#           run the worktree-setup skill scripts in the current directory
+#   update  self-update from the fork's GitHub releases
+#   init    zsh completion extras for the commands and flags above
+#
+# Written for Bash 3.2 (upstream's floor) and safe under the bundle's `set -e`.
+
+GTR_EXT_RELEASE_REPO="ain3sh/worktree-cli"
+GTR_EXT_SETUP_SCRIPTS="$HOME/.agents/skills/worktree-setup/scripts"
+
+# Copy function $1 to name $2 so the original stays callable after redefinition.
+_gtr_ext_rename() {
+  if ! declare -f "$1" >/dev/null 2>&1; then
+    echo "worktree-cli extension error: missing upstream function: $1" >&2
+    exit 1
+  fi
+  eval "$(printf '%s ()' "$2"; declare -f "$1" | tail -n +2)"
+}
+
+_gtr_ext_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+# ── worktree-setup integration (break / repair / verify / setup) ────────────
+
+_gtr_ext_setup_script() {
+  local script="$GTR_EXT_SETUP_SCRIPTS/$1.py"
+  if [ ! -f "$script" ]; then
+    log_error "Missing worktree setup script: $script"
+    return 1
+  fi
+  command uv run --no-project python "$script"
+}
+
+_gtr_ext_setup_in_dir() {
+  local dir="$1" mode="$2"
+  case "$mode" in
+    break|repair|verify)
+      (cd "$dir" && _gtr_ext_setup_script "$mode")
+      ;;
+    setup)
+      (cd "$dir" && _gtr_ext_setup_script repair) || return $?
+      (cd "$dir" && _gtr_ext_setup_script verify)
+      ;;
+  esac
+}
+
+# ── new: dirty carryover + automatic setup ──────────────────────────────────
+
+_gtr_ext_dirty_capture() {
+  local src="$1" state="$2" file
+
+  mkdir -p "$state/untracked" || return 1
+  git -C "$src" diff --binary > "$state/unstaged.patch" || return 1
+  git -C "$src" diff --binary --cached > "$state/staged.patch" || return 1
+  git -C "$src" ls-files --others --exclude-standard -z > "$state/untracked.zlist" || return 1
+
+  local unmerged
+  unmerged="$(git -C "$src" diff --name-only --diff-filter=U 2>/dev/null)" || true
+  if [ -n "$unmerged" ]; then
+    echo "Not carrying over unmerged/conflicted path(s); resolve them in the source worktree:" >&2
+    printf '%s\n' "$unmerged" | sed 's/^/  /' >&2
+  fi
+
+  while IFS= read -r -d '' file; do
+    [ -n "$file" ] || continue
+    mkdir -p -- "$state/untracked/$(dirname -- "$file")" || return 1
+    cp -a -- "$src/$file" "$state/untracked/$file" || return 1
+  done < "$state/untracked.zlist"
+}
+
+_gtr_ext_dirty_apply() {
+  local dest="$1" state="$2" file patch applied=0
+
+  for patch in staged unstaged; do
+    [ -s "$state/$patch.patch" ] || continue
+    # Probe first: a patch that cannot apply at all is skipped, not fatal.
+    git -C "$dest" apply --numstat "$state/$patch.patch" >/dev/null 2>&1 || continue
+    git -C "$dest" apply --3way "$state/$patch.patch" || return 1
+    applied=1
+  done
+  if [ "$applied" -eq 1 ]; then
+    git -C "$dest" reset --mixed >/dev/null || return 1
+  fi
+
+  while IFS= read -r -d '' file; do
+    [ -n "$file" ] || continue
+    if [ -e "$dest/$file" ]; then
+      echo "Refusing to overwrite existing untracked path in new worktree: $file" >&2
+      return 1
+    fi
+  done < "$state/untracked.zlist"
+
+  if [ -s "$state/untracked.zlist" ]; then
+    cp -a -- "$state/untracked/." "$dest/" || return 1
+  fi
+}
+
+_gtr_ext_rename cmd_create _gtr_upstream_cmd_create
+cmd_create() {
+  local _ext_arg _ext_no_setup=0 _ext_has_from=0
+  local _ext_pass=()
+  for _ext_arg in "$@"; do
+    case "$_ext_arg" in
+      --no-setup) _ext_no_setup=1 ;;
+      --from|--from-current) _ext_has_from=1; _ext_pass[${#_ext_pass[@]}]="$_ext_arg" ;;
+      *) _ext_pass[${#_ext_pass[@]}]="$_ext_arg" ;;
+    esac
+  done
+
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _gtr_upstream_cmd_create ${_ext_pass[@]+"${_ext_pass[@]}"}
+    return
+  fi
+
+  local _ext_state _ext_has_dirty=0
+  _ext_state="$(mktemp -d "${TMPDIR:-/tmp}/gtr-dirty.XXXXXX")"
+  # shellcheck disable=SC2064  # expand now: upstream create exits on failure
+  trap "rm -rf -- '$_ext_state'" EXIT
+
+  _gtr_ext_dirty_capture "$PWD" "$_ext_state" || exit 1
+
+  if [ -s "$_ext_state/staged.patch" ] || [ -s "$_ext_state/unstaged.patch" ] || [ -s "$_ext_state/untracked.zlist" ]; then
+    _ext_has_dirty=1
+  fi
+  if [ "$_ext_has_dirty" -eq 1 ] && [ "$_ext_has_from" -eq 0 ]; then
+    _ext_pass[${#_ext_pass[@]}]="--from-current"
+  fi
+
+  local _ext_before _ext_after _ext_path _ext_new_dir="" _ext_count=0
+  _ext_before="$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
+
+  _gtr_upstream_cmd_create ${_ext_pass[@]+"${_ext_pass[@]}"}
+
+  if [ "$_ext_has_dirty" -eq 0 ] && [ "$_ext_no_setup" -eq 1 ]; then
+    return 0
+  fi
+
+  _ext_after="$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
+  while IFS= read -r _ext_path; do
+    [ -n "$_ext_path" ] || continue
+    case $'\n'"$_ext_before"$'\n' in
+      *$'\n'"$_ext_path"$'\n'*) ;;
+      *)
+        _ext_new_dir="$_ext_path"
+        _ext_count=$((_ext_count + 1))
+        ;;
+    esac
+  done <<EOF
+$_ext_after
+EOF
+
+  if [ "$_ext_count" -ne 1 ]; then
+    log_error "Created worktree, but could not determine the new directory"
+    exit 1
+  fi
+
+  if [ "$_ext_has_dirty" -eq 1 ]; then
+    if ! _gtr_ext_dirty_apply "$_ext_new_dir" "$_ext_state"; then
+      log_error "Created worktree, but dirty change carryover failed: $_ext_new_dir"
+      exit 1
+    fi
+    log_info "Carried dirty changes into $_ext_new_dir"
+  fi
+
+  if [ "$_ext_no_setup" -eq 0 ]; then
+    if ! _gtr_ext_setup_in_dir "$_ext_new_dir" setup; then
+      log_error "Created worktree, but setup failed: $_ext_new_dir"
+      exit 1
+    fi
+  fi
+}
+
+# ── go: PR-number shorthand ──────────────────────────────────────────────────
+
+# Resolve an open PR number to the worktree checked out on its head branch.
+# Returns 0 with the path on stdout, 1 on ambiguity (reported), 2 to fall
+# through to upstream resolution.
+_gtr_ext_pr_worktree() {
+  local pr="$1" head_ref line path branch
+  local matches=() labels=()
+
+  command -v gh >/dev/null 2>&1 || return 2
+
+  head_ref="$(gh pr view "$pr" --json headRefName --jq '.headRefName' 2>/dev/null)" || return 2
+  [ -n "$head_ref" ] || return 2
+
+  path=""
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) path="${line#worktree }" ;;
+      "branch refs/heads/"*)
+        branch="${line#branch refs/heads/}"
+        if [ -n "$path" ] && [ "$branch" = "$head_ref" ]; then
+          matches[${#matches[@]}]="$path"
+          labels[${#labels[@]}]="$branch	$path"
+        fi
+        ;;
+    esac
+  done <<EOF
+$(git worktree list --porcelain 2>/dev/null)
+EOF
+
+  case "${#matches[@]}" in
+    0) return 2 ;;
+    1)
+      echo "PR #$pr: $head_ref" >&2
+      printf '%s\n' "${matches[0]}"
+      return 0
+      ;;
+    *)
+      echo "PR shorthand '$pr' matched multiple worktrees:" >&2
+      printf '  %s\n' "${labels[@]}" >&2
+      return 1
+      ;;
+  esac
+}
+
+_gtr_ext_rename cmd_go _gtr_upstream_cmd_go
+cmd_go() {
+  if [ "$#" -eq 1 ]; then
+    case "$1" in
+      ''|1|*[!0-9]*) ;;
+      *)
+        local _ext_dir _ext_status=0
+        _ext_dir="$(_gtr_ext_pr_worktree "$1")" || _ext_status=$?
+        if [ "$_ext_status" -eq 0 ]; then
+          printf '%s\n' "$_ext_dir"
+          return 0
+        elif [ "$_ext_status" -eq 1 ]; then
+          exit 1
+        fi
+        ;;
+    esac
+  fi
+  _gtr_upstream_cmd_go "$@"
+}
+
+# ── update: self-update from fork releases ───────────────────────────────────
+
+cmd_update() {
+  parse_args "--check
+--force" "$@"
+
+  if ! command -v gh >/dev/null 2>&1; then
+    log_error "worktree-cli update requires the GitHub CLI (gh)"
+    exit 1
+  fi
+
+  local tag latest current="$GTR_VERSION"
+  tag="$(gh release view -R "$GTR_EXT_RELEASE_REPO" --json tagName --jq '.tagName')" || exit 1
+  latest="${tag#v}"
+
+  echo "installed: $current"
+  echo "latest:    $latest"
+
+  if [ "${_arg_check:-}" = "1" ]; then
+    return 0
+  fi
+  if [ "$current" = "$latest" ] && [ "${_arg_force:-}" != "1" ]; then
+    echo "worktree-cli is already up to date"
+    return 0
+  fi
+
+  local bin_dir="$HOME/.local/bin" tmp name digest expected staged
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/worktree-cli-update.XXXXXX")"
+  # shellcheck disable=SC2064
+  trap "rm -rf -- '$tmp'" EXIT
+
+  gh release download "$tag" -R "$GTR_EXT_RELEASE_REPO" -D "$tmp" \
+    -p worktree-cli -p git-gtr -p worktree-cli.sha256 || exit 1
+
+  mkdir -p "$bin_dir"
+  for name in worktree-cli git-gtr; do
+    digest="$(_gtr_ext_sha256 "$tmp/$name")"
+    expected="$(awk -v n="$name" '{sub(/^\*/, "", $2)} $2 == n {print $1}' "$tmp/worktree-cli.sha256")"
+    if [ -z "$expected" ] || [ "$digest" != "$expected" ]; then
+      log_error "Checksum mismatch for $name: expected ${expected:-none}, got $digest"
+      exit 1
+    fi
+    # Stage beside the destination so the final install is an atomic rename.
+    staged="$bin_dir/.$name.new"
+    cp "$tmp/$name" "$staged"
+    chmod 755 "$staged"
+    mv -f "$staged" "$bin_dir/$name"
+    echo "installed $bin_dir/$name"
+  done
+
+  rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/gtr/init-"* 2>/dev/null || true
+  echo "updated worktree-cli to $latest"
+}
+
+# ── init: zsh completion extras ──────────────────────────────────────────────
+
+_gtr_ext_rename cmd_init _gtr_upstream_cmd_init
+cmd_init() {
+  local shell="" func_name="gtr" arg prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--as" ]; then
+      func_name="$arg"
+      prev=""
+      continue
+    fi
+    case "$arg" in
+      --as) prev="--as" ;;
+      -*) ;;
+      *) [ -z "$shell" ] && shell="$arg" ;;
+    esac
+  done
+
+  _gtr_upstream_cmd_init "$@" || return $?
+  [ "$shell" = "zsh" ] || return 0
+
+  # Not cached with the upstream init output: appended fresh on every init so
+  # fork updates never serve stale extras.
+  sed "s/__FUNC__/$func_name/g" <<'EXTRAS'
+
+# worktree-cli fork extras: completion for helper commands and flags
+if (( $+functions[___FUNC___completion] )); then
+  (( $+functions[___FUNC___upstream_completion] )) || functions[___FUNC___upstream_completion]=$functions[___FUNC___completion]
+  ___FUNC___completion() {
+    ___FUNC___upstream_completion
+    local _gtr_current_word="${words[CURRENT]:-}"
+    if (( CURRENT == 2 )); then
+      local -a _gtr_helper_commands=(
+        'break:Detach the current worktree from main shared state'
+        'repair:Repair the current worktree environment'
+        'verify:Verify the current worktree environment'
+        'setup:Repair and verify the current worktree environment'
+        'update:Update worktree-cli to the latest release'
+      )
+      _describe 'worktree-cli helpers' _gtr_helper_commands
+    fi
+    if [[ "${words[2]}" == "new" && "$_gtr_current_word" == -* ]]; then
+      compadd -- --no-setup
+    fi
+    if [[ "${words[2]}" == "update" && "$_gtr_current_word" == -* ]]; then
+      compadd -- --check --force
+    fi
+  }
+  compdef ___FUNC___completion __FUNC__
+fi
+EXTRAS
+}
+
+# ── help extras ──────────────────────────────────────────────────────────────
+
+_gtr_ext_rename _help_full _gtr_upstream_help_full
+_help_full() {
+  _gtr_upstream_help_full
+  cat <<'EOF'
+
+────────────────────────────────────────────────────────────────────────────────
+
+FORK EXTENSIONS (ain3sh/worktree-cli):
+
+  new additions:
+         Dirty staged, unstaged, and untracked changes are carried from the
+         invoking worktree into the new one (--from-current is added
+         automatically when needed), then worktree-setup repair + verify run.
+         --no-setup: skip the automatic repair + verify step
+
+  break        Detach the current worktree from main's shared environment
+  repair       Repair the current worktree with worktree-setup repair.py
+  verify       Verify the current worktree with worktree-setup verify.py
+  setup        Run repair, then verify, for the current worktree
+  update [--check|--force]
+               Update worktree-cli from the latest GitHub release
+
+  go PR shorthand:
+         'worktree-cli go <pr-number>' (and 'gtr cd <pr-number>' with shell
+         integration) resolves an open PR to the worktree for its head branch
+         via the GitHub CLI.
+EOF
+}
+
+_gtr_ext_rename _help_new _gtr_upstream_help_new
+_help_new() {
+  _gtr_upstream_help_new
+  cat <<'EOF'
+
+Fork additions:
+  --no-setup          Skip the automatic worktree-setup repair + verify step
+
+Default behavior:
+  Dirty staged, unstaged, and untracked changes are carried over from the
+  invoking worktree, and --from-current is added automatically when carrying
+  dirty changes. worktree-setup scripts run through:
+  uv run --no-project python <script>
+EOF
+}
+
+_help_break() {
+  cat <<'EOF'
+worktree-cli break - Detach the current worktree from main's shared environment
+
+Usage: worktree-cli break
+
+Runs the worktree-setup skill's break.py in the current directory.
+EOF
+}
+
+_help_repair() {
+  cat <<'EOF'
+worktree-cli repair - Repair the current worktree environment
+
+Usage: worktree-cli repair
+
+Runs the worktree-setup skill's repair.py in the current directory.
+EOF
+}
+
+_help_verify() {
+  cat <<'EOF'
+worktree-cli verify - Verify the current worktree environment
+
+Usage: worktree-cli verify
+
+Runs the worktree-setup skill's verify.py in the current directory.
+EOF
+}
+
+_help_setup() {
+  cat <<'EOF'
+worktree-cli setup - Repair, then verify, the current worktree environment
+
+Usage: worktree-cli setup
+
+Runs the worktree-setup skill's repair.py, then verify.py, in the current
+directory.
+EOF
+}
+
+_help_update() {
+  cat <<'EOF'
+worktree-cli update - Update worktree-cli from the latest GitHub release
+
+Usage: worktree-cli update [--check|--force]
+
+Downloads the latest release from ain3sh/worktree-cli, verifies checksums,
+and atomically installs into ~/.local/bin. Requires the GitHub CLI (gh).
+
+Options:
+  --check             Only report installed and latest versions
+  --force             Reinstall even when already on the latest version
+EOF
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+
+_gtr_ext_rename main _gtr_upstream_main
+main() {
+  local cmd="${1:-help}"
+  case "$cmd" in
+    break|repair|verify|setup)
+      shift
+      _GTR_CURRENT_COMMAND="$cmd"
+      if [ "$#" -gt 0 ]; then
+        case "$1" in
+          -h|--help) show_command_help ;;
+        esac
+        log_error "Usage: worktree-cli $cmd"
+        exit 1
+      fi
+      _gtr_ext_setup_in_dir "$PWD" "$cmd"
+      ;;
+    update)
+      shift
+      _GTR_CURRENT_COMMAND="$cmd"
+      cmd_update "$@"
+      ;;
+    *)
+      _gtr_upstream_main "$@"
+      ;;
+  esac
 }
 
 # Run main

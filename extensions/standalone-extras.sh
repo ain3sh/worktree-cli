@@ -1,0 +1,488 @@
+#!/usr/bin/env bash
+# Fork extensions (ain3sh/worktree-cli), appended to the standalone build after
+# all upstream code. Layers fork behavior over upstream functions by renaming
+# the upstream definition and redefining the public name:
+#
+#   new     dirty-change carryover into the new worktree, automatic
+#           --from-current, and worktree-setup repair + verify (--no-setup)
+#   go      PR-number shorthand: resolve an open PR to its head-branch worktree
+#   break / repair / verify / setup
+#           run the worktree-setup skill scripts in the current directory
+#   update  self-update from the fork's GitHub releases
+#   init    zsh completion extras for the commands and flags above
+#
+# Written for Bash 3.2 (upstream's floor) and safe under the bundle's `set -e`.
+
+GTR_EXT_RELEASE_REPO="ain3sh/worktree-cli"
+GTR_EXT_SETUP_SCRIPTS="$HOME/.agents/skills/worktree-setup/scripts"
+
+# Copy function $1 to name $2 so the original stays callable after redefinition.
+_gtr_ext_rename() {
+  if ! declare -f "$1" >/dev/null 2>&1; then
+    echo "worktree-cli extension error: missing upstream function: $1" >&2
+    exit 1
+  fi
+  eval "$(printf '%s ()' "$2"; declare -f "$1" | tail -n +2)"
+}
+
+_gtr_ext_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+# ── worktree-setup integration (break / repair / verify / setup) ────────────
+
+_gtr_ext_setup_script() {
+  local script="$GTR_EXT_SETUP_SCRIPTS/$1.py"
+  if [ ! -f "$script" ]; then
+    log_error "Missing worktree setup script: $script"
+    return 1
+  fi
+  command uv run --no-project python "$script"
+}
+
+_gtr_ext_setup_in_dir() {
+  local dir="$1" mode="$2"
+  case "$mode" in
+    break|repair|verify)
+      (cd "$dir" && _gtr_ext_setup_script "$mode")
+      ;;
+    setup)
+      (cd "$dir" && _gtr_ext_setup_script repair) || return $?
+      (cd "$dir" && _gtr_ext_setup_script verify)
+      ;;
+  esac
+}
+
+# ── new: dirty carryover + automatic setup ──────────────────────────────────
+
+_gtr_ext_dirty_capture() {
+  local src="$1" state="$2" file
+
+  mkdir -p "$state/untracked" || return 1
+  git -C "$src" diff --binary > "$state/unstaged.patch" || return 1
+  git -C "$src" diff --binary --cached > "$state/staged.patch" || return 1
+  git -C "$src" ls-files --others --exclude-standard -z > "$state/untracked.zlist" || return 1
+
+  local unmerged
+  unmerged="$(git -C "$src" diff --name-only --diff-filter=U 2>/dev/null)" || true
+  if [ -n "$unmerged" ]; then
+    echo "Not carrying over unmerged/conflicted path(s); resolve them in the source worktree:" >&2
+    printf '%s\n' "$unmerged" | sed 's/^/  /' >&2
+  fi
+
+  while IFS= read -r -d '' file; do
+    [ -n "$file" ] || continue
+    mkdir -p -- "$state/untracked/$(dirname -- "$file")" || return 1
+    cp -a -- "$src/$file" "$state/untracked/$file" || return 1
+  done < "$state/untracked.zlist"
+}
+
+_gtr_ext_dirty_apply() {
+  local dest="$1" state="$2" file patch applied=0
+
+  for patch in staged unstaged; do
+    [ -s "$state/$patch.patch" ] || continue
+    # Probe first: a patch that cannot apply at all is skipped, not fatal.
+    git -C "$dest" apply --numstat "$state/$patch.patch" >/dev/null 2>&1 || continue
+    git -C "$dest" apply --3way "$state/$patch.patch" || return 1
+    applied=1
+  done
+  if [ "$applied" -eq 1 ]; then
+    git -C "$dest" reset --mixed >/dev/null || return 1
+  fi
+
+  while IFS= read -r -d '' file; do
+    [ -n "$file" ] || continue
+    if [ -e "$dest/$file" ]; then
+      echo "Refusing to overwrite existing untracked path in new worktree: $file" >&2
+      return 1
+    fi
+  done < "$state/untracked.zlist"
+
+  if [ -s "$state/untracked.zlist" ]; then
+    cp -a -- "$state/untracked/." "$dest/" || return 1
+  fi
+}
+
+_gtr_ext_rename cmd_create _gtr_upstream_cmd_create
+cmd_create() {
+  local _ext_arg _ext_no_setup=0 _ext_has_from=0
+  local _ext_pass=()
+  for _ext_arg in "$@"; do
+    case "$_ext_arg" in
+      --no-setup) _ext_no_setup=1 ;;
+      --from|--from-current) _ext_has_from=1; _ext_pass[${#_ext_pass[@]}]="$_ext_arg" ;;
+      *) _ext_pass[${#_ext_pass[@]}]="$_ext_arg" ;;
+    esac
+  done
+
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _gtr_upstream_cmd_create ${_ext_pass[@]+"${_ext_pass[@]}"}
+    return
+  fi
+
+  local _ext_state _ext_has_dirty=0
+  _ext_state="$(mktemp -d "${TMPDIR:-/tmp}/gtr-dirty.XXXXXX")"
+  # shellcheck disable=SC2064  # expand now: upstream create exits on failure
+  trap "rm -rf -- '$_ext_state'" EXIT
+
+  _gtr_ext_dirty_capture "$PWD" "$_ext_state" || exit 1
+
+  if [ -s "$_ext_state/staged.patch" ] || [ -s "$_ext_state/unstaged.patch" ] || [ -s "$_ext_state/untracked.zlist" ]; then
+    _ext_has_dirty=1
+  fi
+  if [ "$_ext_has_dirty" -eq 1 ] && [ "$_ext_has_from" -eq 0 ]; then
+    _ext_pass[${#_ext_pass[@]}]="--from-current"
+  fi
+
+  local _ext_before _ext_after _ext_path _ext_new_dir="" _ext_count=0
+  _ext_before="$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
+
+  _gtr_upstream_cmd_create ${_ext_pass[@]+"${_ext_pass[@]}"}
+
+  if [ "$_ext_has_dirty" -eq 0 ] && [ "$_ext_no_setup" -eq 1 ]; then
+    return 0
+  fi
+
+  _ext_after="$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
+  while IFS= read -r _ext_path; do
+    [ -n "$_ext_path" ] || continue
+    case $'\n'"$_ext_before"$'\n' in
+      *$'\n'"$_ext_path"$'\n'*) ;;
+      *)
+        _ext_new_dir="$_ext_path"
+        _ext_count=$((_ext_count + 1))
+        ;;
+    esac
+  done <<EOF
+$_ext_after
+EOF
+
+  if [ "$_ext_count" -ne 1 ]; then
+    log_error "Created worktree, but could not determine the new directory"
+    exit 1
+  fi
+
+  if [ "$_ext_has_dirty" -eq 1 ]; then
+    if ! _gtr_ext_dirty_apply "$_ext_new_dir" "$_ext_state"; then
+      log_error "Created worktree, but dirty change carryover failed: $_ext_new_dir"
+      exit 1
+    fi
+    log_info "Carried dirty changes into $_ext_new_dir"
+  fi
+
+  if [ "$_ext_no_setup" -eq 0 ]; then
+    if ! _gtr_ext_setup_in_dir "$_ext_new_dir" setup; then
+      log_error "Created worktree, but setup failed: $_ext_new_dir"
+      exit 1
+    fi
+  fi
+}
+
+# ── go: PR-number shorthand ──────────────────────────────────────────────────
+
+# Resolve an open PR number to the worktree checked out on its head branch.
+# Returns 0 with the path on stdout, 1 on ambiguity (reported), 2 to fall
+# through to upstream resolution.
+_gtr_ext_pr_worktree() {
+  local pr="$1" head_ref line path branch
+  local matches=() labels=()
+
+  command -v gh >/dev/null 2>&1 || return 2
+
+  head_ref="$(gh pr view "$pr" --json headRefName --jq '.headRefName' 2>/dev/null)" || return 2
+  [ -n "$head_ref" ] || return 2
+
+  path=""
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) path="${line#worktree }" ;;
+      "branch refs/heads/"*)
+        branch="${line#branch refs/heads/}"
+        if [ -n "$path" ] && [ "$branch" = "$head_ref" ]; then
+          matches[${#matches[@]}]="$path"
+          labels[${#labels[@]}]="$branch	$path"
+        fi
+        ;;
+    esac
+  done <<EOF
+$(git worktree list --porcelain 2>/dev/null)
+EOF
+
+  case "${#matches[@]}" in
+    0) return 2 ;;
+    1)
+      echo "PR #$pr: $head_ref" >&2
+      printf '%s\n' "${matches[0]}"
+      return 0
+      ;;
+    *)
+      echo "PR shorthand '$pr' matched multiple worktrees:" >&2
+      printf '  %s\n' "${labels[@]}" >&2
+      return 1
+      ;;
+  esac
+}
+
+_gtr_ext_rename cmd_go _gtr_upstream_cmd_go
+cmd_go() {
+  if [ "$#" -eq 1 ]; then
+    case "$1" in
+      ''|1|*[!0-9]*) ;;
+      *)
+        local _ext_dir _ext_status=0
+        _ext_dir="$(_gtr_ext_pr_worktree "$1")" || _ext_status=$?
+        if [ "$_ext_status" -eq 0 ]; then
+          printf '%s\n' "$_ext_dir"
+          return 0
+        elif [ "$_ext_status" -eq 1 ]; then
+          exit 1
+        fi
+        ;;
+    esac
+  fi
+  _gtr_upstream_cmd_go "$@"
+}
+
+# ── update: self-update from fork releases ───────────────────────────────────
+
+cmd_update() {
+  parse_args "--check
+--force" "$@"
+
+  if ! command -v gh >/dev/null 2>&1; then
+    log_error "worktree-cli update requires the GitHub CLI (gh)"
+    exit 1
+  fi
+
+  local tag latest current="$GTR_VERSION"
+  tag="$(gh release view -R "$GTR_EXT_RELEASE_REPO" --json tagName --jq '.tagName')" || exit 1
+  latest="${tag#v}"
+
+  echo "installed: $current"
+  echo "latest:    $latest"
+
+  if [ "${_arg_check:-}" = "1" ]; then
+    return 0
+  fi
+  if [ "$current" = "$latest" ] && [ "${_arg_force:-}" != "1" ]; then
+    echo "worktree-cli is already up to date"
+    return 0
+  fi
+
+  local bin_dir="$HOME/.local/bin" tmp name digest expected staged
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/worktree-cli-update.XXXXXX")"
+  # shellcheck disable=SC2064
+  trap "rm -rf -- '$tmp'" EXIT
+
+  gh release download "$tag" -R "$GTR_EXT_RELEASE_REPO" -D "$tmp" \
+    -p worktree-cli -p git-gtr -p worktree-cli.sha256 || exit 1
+
+  mkdir -p "$bin_dir"
+  for name in worktree-cli git-gtr; do
+    digest="$(_gtr_ext_sha256 "$tmp/$name")"
+    expected="$(awk -v n="$name" '{sub(/^\*/, "", $2)} $2 == n {print $1}' "$tmp/worktree-cli.sha256")"
+    if [ -z "$expected" ] || [ "$digest" != "$expected" ]; then
+      log_error "Checksum mismatch for $name: expected ${expected:-none}, got $digest"
+      exit 1
+    fi
+    # Stage beside the destination so the final install is an atomic rename.
+    staged="$bin_dir/.$name.new"
+    cp "$tmp/$name" "$staged"
+    chmod 755 "$staged"
+    mv -f "$staged" "$bin_dir/$name"
+    echo "installed $bin_dir/$name"
+  done
+
+  rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/gtr/init-"* 2>/dev/null || true
+  echo "updated worktree-cli to $latest"
+}
+
+# ── init: zsh completion extras ──────────────────────────────────────────────
+
+_gtr_ext_rename cmd_init _gtr_upstream_cmd_init
+cmd_init() {
+  local shell="" func_name="gtr" arg prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--as" ]; then
+      func_name="$arg"
+      prev=""
+      continue
+    fi
+    case "$arg" in
+      --as) prev="--as" ;;
+      -*) ;;
+      *) [ -z "$shell" ] && shell="$arg" ;;
+    esac
+  done
+
+  _gtr_upstream_cmd_init "$@" || return $?
+  [ "$shell" = "zsh" ] || return 0
+
+  # Not cached with the upstream init output: appended fresh on every init so
+  # fork updates never serve stale extras.
+  sed "s/__FUNC__/$func_name/g" <<'EXTRAS'
+
+# worktree-cli fork extras: completion for helper commands and flags
+if (( $+functions[___FUNC___completion] )); then
+  (( $+functions[___FUNC___upstream_completion] )) || functions[___FUNC___upstream_completion]=$functions[___FUNC___completion]
+  ___FUNC___completion() {
+    ___FUNC___upstream_completion
+    local _gtr_current_word="${words[CURRENT]:-}"
+    if (( CURRENT == 2 )); then
+      local -a _gtr_helper_commands=(
+        'break:Detach the current worktree from main shared state'
+        'repair:Repair the current worktree environment'
+        'verify:Verify the current worktree environment'
+        'setup:Repair and verify the current worktree environment'
+        'update:Update worktree-cli to the latest release'
+      )
+      _describe 'worktree-cli helpers' _gtr_helper_commands
+    fi
+    if [[ "${words[2]}" == "new" && "$_gtr_current_word" == -* ]]; then
+      compadd -- --no-setup
+    fi
+    if [[ "${words[2]}" == "update" && "$_gtr_current_word" == -* ]]; then
+      compadd -- --check --force
+    fi
+  }
+  compdef ___FUNC___completion __FUNC__
+fi
+EXTRAS
+}
+
+# ── help extras ──────────────────────────────────────────────────────────────
+
+_gtr_ext_rename _help_full _gtr_upstream_help_full
+_help_full() {
+  _gtr_upstream_help_full
+  cat <<'EOF'
+
+────────────────────────────────────────────────────────────────────────────────
+
+FORK EXTENSIONS (ain3sh/worktree-cli):
+
+  new additions:
+         Dirty staged, unstaged, and untracked changes are carried from the
+         invoking worktree into the new one (--from-current is added
+         automatically when needed), then worktree-setup repair + verify run.
+         --no-setup: skip the automatic repair + verify step
+
+  break        Detach the current worktree from main's shared environment
+  repair       Repair the current worktree with worktree-setup repair.py
+  verify       Verify the current worktree with worktree-setup verify.py
+  setup        Run repair, then verify, for the current worktree
+  update [--check|--force]
+               Update worktree-cli from the latest GitHub release
+
+  go PR shorthand:
+         'worktree-cli go <pr-number>' (and 'gtr cd <pr-number>' with shell
+         integration) resolves an open PR to the worktree for its head branch
+         via the GitHub CLI.
+EOF
+}
+
+_gtr_ext_rename _help_new _gtr_upstream_help_new
+_help_new() {
+  _gtr_upstream_help_new
+  cat <<'EOF'
+
+Fork additions:
+  --no-setup          Skip the automatic worktree-setup repair + verify step
+
+Default behavior:
+  Dirty staged, unstaged, and untracked changes are carried over from the
+  invoking worktree, and --from-current is added automatically when carrying
+  dirty changes. worktree-setup scripts run through:
+  uv run --no-project python <script>
+EOF
+}
+
+_help_break() {
+  cat <<'EOF'
+worktree-cli break - Detach the current worktree from main's shared environment
+
+Usage: worktree-cli break
+
+Runs the worktree-setup skill's break.py in the current directory.
+EOF
+}
+
+_help_repair() {
+  cat <<'EOF'
+worktree-cli repair - Repair the current worktree environment
+
+Usage: worktree-cli repair
+
+Runs the worktree-setup skill's repair.py in the current directory.
+EOF
+}
+
+_help_verify() {
+  cat <<'EOF'
+worktree-cli verify - Verify the current worktree environment
+
+Usage: worktree-cli verify
+
+Runs the worktree-setup skill's verify.py in the current directory.
+EOF
+}
+
+_help_setup() {
+  cat <<'EOF'
+worktree-cli setup - Repair, then verify, the current worktree environment
+
+Usage: worktree-cli setup
+
+Runs the worktree-setup skill's repair.py, then verify.py, in the current
+directory.
+EOF
+}
+
+_help_update() {
+  cat <<'EOF'
+worktree-cli update - Update worktree-cli from the latest GitHub release
+
+Usage: worktree-cli update [--check|--force]
+
+Downloads the latest release from ain3sh/worktree-cli, verifies checksums,
+and atomically installs into ~/.local/bin. Requires the GitHub CLI (gh).
+
+Options:
+  --check             Only report installed and latest versions
+  --force             Reinstall even when already on the latest version
+EOF
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+
+_gtr_ext_rename main _gtr_upstream_main
+main() {
+  local cmd="${1:-help}"
+  case "$cmd" in
+    break|repair|verify|setup)
+      shift
+      _GTR_CURRENT_COMMAND="$cmd"
+      if [ "$#" -gt 0 ]; then
+        case "$1" in
+          -h|--help) show_command_help ;;
+        esac
+        log_error "Usage: worktree-cli $cmd"
+        exit 1
+      fi
+      _gtr_ext_setup_in_dir "$PWD" "$cmd"
+      ;;
+    update)
+      shift
+      _GTR_CURRENT_COMMAND="$cmd"
+      cmd_update "$@"
+      ;;
+    *)
+      _gtr_upstream_main "$@"
+      ;;
+  esac
+}
