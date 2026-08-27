@@ -591,6 +591,29 @@ _cfg_read_bool() {
 # Precedence: worktree > local > .gtrconfig > global > system > default.
 # Usage: cfg_bool key [default]
 # Returns: 0 for true, 1 for false.
+cfg_bool() {
+  local key="$1" default="${2:-false}"
+  local file_key value source config_file
+  file_key=$(cfg_map_to_file_key "$key")
+
+  for source in --worktree --local file --global --system; do
+    if [ "$source" = "file" ]; then
+      [ -z "$file_key" ] && continue
+      config_file=$(_gtrconfig_path)
+      if [ -z "$config_file" ] || [ ! -f "$config_file" ]; then
+        continue
+      fi
+      value=$(_cfg_read_bool "$file_key" -f "$config_file") || continue
+    else
+      value=$(_cfg_read_bool "$key" "$source") || continue
+    fi
+    [ "$value" = "true" ]
+    return
+  done
+
+  [ "$default" = "true" ]
+}
+
 # Convert scope name to git config flag
 # Usage: _cfg_scope_flag <scope>
 # Returns: --local, --global, or --system
