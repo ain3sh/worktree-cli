@@ -10,6 +10,9 @@
 #           run the worktree-setup skill scripts in the current directory
 #   update  self-update from the fork's GitHub releases
 #   init    zsh completion extras for the commands and flags above
+#   cfg_bool
+#           fix the --worktree probe so unset keys reach their documented
+#           default in multi-worktree repos without extensions.worktreeConfig
 #
 # Written for Bash 3.2 (upstream's floor) and safe under the bundle's `set -e`.
 
@@ -31,6 +34,51 @@ _gtr_ext_sha256() {
   else
     shasum -a 256 "$1" | awk '{print $1}'
   fi
+}
+
+# ── config: fix cfg_bool worktree probe ─────────────────────────────────────
+# Upstream's cfg_bool only tolerates status 3 (unrecognized option) from the
+# --worktree probe, but git exits 128 in any multi-worktree repo without
+# extensions.worktreeConfig — i.e. every normal setup this tool creates.
+# _cfg_read_bool maps that to status 2, which upstream treats as an explicit
+# false: an unset key never reaches its documented default (sparse.inherit is
+# silently off) and lower-precedence sources are never consulted. Redefine
+# cfg_bool so a failed worktree probe always falls through.
+cfg_bool() {
+  local key="$1" default="${2:-false}" source candidate value status
+  local file_key="" config_file=""
+  local args=()
+
+  for source in worktree local file global system; do
+    candidate="$key"
+    case "$source" in
+      worktree) args=(--worktree) ;;
+      local) args=(--local) ;;
+      file)
+        file_key=$(cfg_map_to_file_key "$key")
+        [ -n "$file_key" ] || continue
+        config_file=$(_gtrconfig_path)
+        [ -f "$config_file" ] || continue
+        candidate="$file_key"
+        args=(-f "$config_file")
+        ;;
+      global) args=(--global) ;;
+      system) args=(--system) ;;
+    esac
+    if value=$(_cfg_read_bool "$candidate" "${args[@]}"); then
+      [ "$value" = "true" ]
+      return
+    else
+      status=$?
+      [ "$source" = "worktree" ] && continue
+      [ "$status" -eq 2 ] && return 1
+    fi
+  done
+
+  case "$default" in
+    [tT][rR][uU][eE]|[yY][eE][sS]|1|[oO][nN]) return 0 ;;
+  esac
+  return 1
 }
 
 # ── worktree-setup integration (break / repair / verify / setup) ────────────
