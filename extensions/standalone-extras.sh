@@ -85,22 +85,24 @@ cfg_bool() {
 
 _gtr_ext_setup_script() {
   local script="$GTR_EXT_SETUP_SCRIPTS/$1.py"
+  shift
   if [ ! -f "$script" ]; then
     log_error "Missing worktree setup script: $script"
     return 1
   fi
-  command uv run --no-project python "$script"
+  command uv run --no-project python "$script" "$@"
 }
 
 _gtr_ext_setup_in_dir() {
   local dir="$1" mode="$2"
+  shift 2
   case "$mode" in
     break|repair|verify)
-      (cd "$dir" && _gtr_ext_setup_script "$mode")
+      (cd "$dir" && _gtr_ext_setup_script "$mode" "$@")
       ;;
     setup)
-      (cd "$dir" && _gtr_ext_setup_script repair) || return $?
-      (cd "$dir" && _gtr_ext_setup_script verify)
+      (cd "$dir" && _gtr_ext_setup_script repair "$@") || return $?
+      (cd "$dir" && _gtr_ext_setup_script verify "$@")
       ;;
   esac
 }
@@ -224,7 +226,7 @@ EOF
   fi
 
   if [ "$_ext_no_setup" -eq 0 ]; then
-    if ! _gtr_ext_setup_in_dir "$_ext_new_dir" setup; then
+    if ! _gtr_ext_setup_in_dir "$_ext_new_dir" setup --from "$PWD"; then
       log_error "Created worktree, but setup failed: $_ext_new_dir"
       exit 1
     fi
@@ -394,6 +396,9 @@ if (( $+functions[___FUNC___completion] )); then
     if [[ "${words[2]}" == "new" && "$_gtr_current_word" == -* ]]; then
       compadd -- --no-setup
     fi
+    if [[ "${words[2]}" == (repair|verify|setup) && "$_gtr_current_word" == -* ]]; then
+      compadd -- --from
+    fi
     if [[ "${words[2]}" == "update" && "$_gtr_current_word" == -* ]]; then
       compadd -- --check --force
     fi
@@ -421,9 +426,12 @@ FORK EXTENSIONS (ain3sh/worktree-cli):
          --no-setup: skip the automatic repair + verify step
 
   break        Detach the current worktree from main's shared environment
-  repair       Repair the current worktree with worktree-setup repair.py
-  verify       Verify the current worktree with worktree-setup verify.py
-  setup        Run repair, then verify, for the current worktree
+  repair [--from WORKTREE]
+               Repair the current worktree from a registered source worktree
+  verify [--from WORKTREE]
+               Verify the current worktree against the same source contract
+  setup [--from WORKTREE]
+               Run source-aware repair, then verify, for the current worktree
   update [--check|--force]
                Update worktree-cli from the latest GitHub release
 
@@ -464,9 +472,10 @@ _help_repair() {
   cat <<'EOF'
 worktree-cli repair - Repair the current worktree environment
 
-Usage: worktree-cli repair
+Usage: worktree-cli repair [--from WORKTREE]
 
-Runs the worktree-setup skill's repair.py in the current directory.
+Repairs the current worktree from the primary worktree by default. --from
+accepts a registered worktree path, directory name, or branch.
 EOF
 }
 
@@ -474,9 +483,10 @@ _help_verify() {
   cat <<'EOF'
 worktree-cli verify - Verify the current worktree environment
 
-Usage: worktree-cli verify
+Usage: worktree-cli verify [--from WORKTREE]
 
-Runs the worktree-setup skill's verify.py in the current directory.
+Verifies the current worktree against the primary worktree by default. --from
+accepts the same registered source identifiers as repair.
 EOF
 }
 
@@ -484,10 +494,10 @@ _help_setup() {
   cat <<'EOF'
 worktree-cli setup - Repair, then verify, the current worktree environment
 
-Usage: worktree-cli setup
+Usage: worktree-cli setup [--from WORKTREE]
 
 Runs the worktree-setup skill's repair.py, then verify.py, in the current
-directory.
+directory. --from is passed to both operations.
 EOF
 }
 
@@ -515,14 +525,14 @@ main() {
     break|repair|verify|setup)
       shift
       _GTR_CURRENT_COMMAND="$cmd"
-      if [ "$#" -gt 0 ]; then
-        case "$1" in
-          -h|--help) show_command_help ;;
-        esac
+      case "${1:-}" in
+        -h|--help) show_command_help ;;
+      esac
+      if [ "$cmd" = "break" ] && [ "$#" -gt 0 ]; then
         log_error "Usage: worktree-cli $cmd"
         exit 1
       fi
-      _gtr_ext_setup_in_dir "$PWD" "$cmd"
+      _gtr_ext_setup_in_dir "$PWD" "$cmd" "$@"
       ;;
     update)
       shift

@@ -73,9 +73,10 @@ On top of upstream, this build layers in (see `extensions/standalone-extras.sh`)
 
 | Extension | Description |
 |-----------|-------------|
-| `new` | Carries dirty staged/unstaged/untracked changes from the invoking worktree into the new one (auto `--from-current`), then runs the worktree-setup skill's repair + verify (`--no-setup` to skip) |
+| `new` | Carries dirty staged/unstaged/untracked changes from the invoking worktree into the new one (auto `--from-current`), then repairs + verifies from the invoking worktree (`--no-setup` to skip) |
 | `go <pr-number>` | Resolves an open PR to the worktree for its head branch via `gh` (also powers `gwk cd <pr-number>`) |
-| `break` / `repair` / `verify` / `setup` | Run `~/.agents/skills/worktree-setup/scripts/*.py` in the current worktree |
+| `repair` / `verify` / `setup` | Run the worktree-setup scripts in the current worktree; `--from <worktree>` selects a registered source by path, directory name, or branch |
+| `break` | Detach dependencies and artifacts shared with any registered sibling worktree |
 | `update [--check\|--force]` | Self-update from this repo's GitHub releases (checksum-verified, atomic install into `~/.local/bin`) |
 | `init zsh` | Appends completion extras for the commands and flags above |
 
@@ -88,6 +89,9 @@ worktree-cli new feature-auth --from develop
 # Create parallel worktrees from current branch
 worktree-cli new experiment-1 --from-current
 worktree-cli new experiment-2 --from-current
+
+# Repair an existing worktree from a healthy sibling
+worktree-cli setup --from experiment-1
 
 # Run tests in a worktree
 worktree-cli run feature-auth npm test
