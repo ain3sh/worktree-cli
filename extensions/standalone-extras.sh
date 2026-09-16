@@ -5,6 +5,8 @@
 #
 #   new     dirty-change carryover into the new worktree, automatic
 #           --from-current, and worktree-setup repair + verify (--no-setup)
+#   rm      delete the local branch along with the worktree by default
+#           (--keep-branch opts out); remote refs are never touched
 #   go      PR-number shorthand: resolve an open PR to its head-branch worktree
 #   break / repair / verify / setup
 #           run the worktree-setup skill scripts in the current directory
@@ -233,6 +235,54 @@ EOF
   fi
 }
 
+# ── rm: delete the local branch by default ──────────────────────────────────
+# Upstream keeps the branch unless --delete-branch is passed, so finished
+# worktrees leave stale local branches behind and a later 'new <name>'
+# silently reuses one with its long-gone base. Fork default: delete the
+# local branch along with the worktree; --keep-branch opts out. Local
+# branches only — remote refs are never touched.
+_gtr_ext_rename cmd_remove _gtr_upstream_cmd_remove
+cmd_remove() {
+  local _ext_arg _ext_keep=0
+  for _ext_arg in "$@"; do
+    if [ "$_ext_arg" = "--keep-branch" ]; then
+      _ext_keep=1
+    fi
+  done
+
+  local _ext_pass=()
+  for _ext_arg in "$@"; do
+    case "$_ext_arg" in
+      --keep-branch) ;;
+      --delete-branch)
+        if [ "$_ext_keep" -eq 0 ]; then
+          _ext_pass[${#_ext_pass[@]}]="$_ext_arg"
+        fi
+        ;;
+      *) _ext_pass[${#_ext_pass[@]}]="$_ext_arg" ;;
+    esac
+  done
+  if [ "$_ext_keep" -eq 0 ]; then
+    _ext_pass[${#_ext_pass[@]}]="--delete-branch"
+  fi
+  _gtr_upstream_cmd_remove ${_ext_pass[@]+"${_ext_pass[@]}"}
+}
+
+_gtr_ext_rename _help_rm _gtr_upstream_help_rm
+_help_rm() {
+  _gtr_upstream_help_rm
+  cat <<'EOF'
+
+Fork additions:
+  --keep-branch       Keep the local branch after removing the worktree
+
+Default behavior:
+  The local branch is deleted along with the worktree (upstream requires an
+  explicit --delete-branch). Remote branches are never touched. Each branch
+  deletion still asks for confirmation unless --yes is passed.
+EOF
+}
+
 # ── go: PR-number shorthand ──────────────────────────────────────────────────
 
 # Resolve an open PR number to the worktree checked out on its head branch.
@@ -396,6 +446,9 @@ if (( $+functions[___FUNC___completion] )); then
     if [[ "${words[2]}" == "new" && "$_gtr_current_word" == -* ]]; then
       compadd -- --no-setup
     fi
+    if [[ "${words[2]}" == "rm" && "$_gtr_current_word" == -* ]]; then
+      compadd -- --keep-branch
+    fi
     if [[ "${words[2]}" == (repair|verify|setup) && "$_gtr_current_word" == -* ]]; then
       compadd -- --from
     fi
@@ -424,6 +477,10 @@ FORK EXTENSIONS (ain3sh/worktree-cli):
          invoking worktree into the new one (--from-current is added
          automatically when needed), then worktree-setup repair + verify run.
          --no-setup: skip the automatic repair + verify step
+
+  rm additions:
+         The local branch is deleted along with the worktree by default;
+         --keep-branch retains it. Remote branches are never touched.
 
   break        Detach the current worktree from main's shared environment
   repair [--from WORKTREE]

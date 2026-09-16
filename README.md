@@ -42,7 +42,7 @@ worktree-cli config set gtr.ai.default claude
 worktree-cli new my-feature        # Create worktree
 worktree-cli editor my-feature     # Open in editor
 worktree-cli ai my-feature         # Start AI tool
-worktree-cli rm my-feature         # Clean up when done
+worktree-cli rm my-feature         # Clean up when done (deletes the local branch too)
 
 # Recommended shell integration (enables `gwk cd`, `gwk new --cd`, completions)
 # Add to ~/.zshrc:
@@ -54,7 +54,7 @@ eval "$(worktree-cli init zsh --as gwk)"
 | Command | Description |
 |---------|-------------|
 | `new <branch>` | Create a worktree for a branch |
-| `rm <branch>` | Remove a worktree |
+| `rm <branch>` | Remove a worktree (deletes its local branch by default; `--keep-branch` opts out) |
 | `editor <branch>` | Open worktree in your editor |
 | `ai <branch>` | Start AI coding tool in worktree |
 | `go <branch>` | Print worktree path (use with `cd "$(worktree-cli go branch)"`) |
@@ -99,8 +99,11 @@ worktree-cli run feature-auth npm test
 # Navigate to a worktree
 cd "$(worktree-cli go feature-auth)"
 
-# Remove worktree and delete the branch
-worktree-cli rm feature-auth --delete-branch
+# Remove worktree and its local branch (default; remotes are never touched)
+worktree-cli rm feature-auth
+
+# Keep the local branch instead
+worktree-cli rm feature-auth --keep-branch
 
 # Open main repo (use '1' as identifier)
 worktree-cli editor 1
