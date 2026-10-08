@@ -4,7 +4,7 @@
 # the upstream definition and redefining the public name:
 #
 #   new     dirty-change carryover into the new worktree, automatic
-#           --from-current, and worktree-setup repair + verify (--no-setup)
+#           --from-current, and repair + repository setup + verify (--no-setup)
 #   rm      delete the local branch along with the worktree by default
 #           (--keep-branch opts out); remote refs are never touched
 #   go      PR-number shorthand: resolve an open PR to its head-branch worktree
@@ -104,9 +104,80 @@ _gtr_ext_setup_in_dir() {
       ;;
     setup)
       (cd "$dir" && _gtr_ext_setup_script repair "$@") || return $?
+      (cd "$dir" && _gtr_ext_repo_setup) || return $?
       (cd "$dir" && _gtr_ext_setup_script verify "$@")
       ;;
   esac
+}
+
+# Repository hooks override discovery, including untrusted hooks: never run a
+# guessed command in place of a deliberately configured one.
+_gtr_ext_repo_setup() {
+  local status
+  status=$(_hooks_phase_status postCreate)
+  if [ "$status" != "none" ]; then
+    run_hooks postCreate \
+      REPO_ROOT="$(discover_repo_root)" \
+      WORKTREE_PATH="$PWD" \
+      BRANCH="$(get_current_branch)"
+    return
+  fi
+  _gtr_ext_auto_setup
+}
+
+# Only invoke declared root setup tasks. The repository owns orchestration of
+# its packages; we neither recurse into them nor install dependencies.
+_gtr_ext_auto_setup() {
+  command uv run --no-project python - <<'PY'
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+commands = []
+manifest = Path("package.json")
+if manifest.is_file():
+    package = json.loads(manifest.read_text())
+    if package.get("scripts", {}).get("setup"):
+        manager = package.get("packageManager", "").split("@", 1)[0]
+        if not manager:
+            locks = {
+                "npm": ("package-lock.json", "npm-shrinkwrap.json"),
+                "pnpm": ("pnpm-lock.yaml",),
+                "yarn": ("yarn.lock",),
+                "bun": ("bun.lock", "bun.lockb"),
+            }
+            managers = [name for name, files in locks.items()
+                        if any(Path(file).is_file() for file in files)]
+            if len(managers) > 1:
+                sys.exit("Multiple package-manager lockfiles; declare packageManager or configure gtr.hook.postCreate")
+            manager = managers[0] if managers else "npm"
+        if manager not in ("npm", "pnpm", "yarn", "bun"):
+            sys.exit(f"Unsupported packageManager {manager!r}; configure gtr.hook.postCreate")
+        commands.append([manager, "run", "setup"])
+
+# Literal root targets only. Dynamic/imported targets can use explicit hooks.
+for names, pattern, runner in (
+    (("GNUmakefile", "makefile", "Makefile"), r"^setup\s*:(?!=)", "make"),
+    (("justfile", ".justfile", "Justfile"), r"^setup\s*:", "just"),
+):
+    task_file = next((Path(name) for name in names if Path(name).is_file()), None)
+    if task_file and re.search(pattern, task_file.read_text(), re.MULTILINE):
+        commands.append([runner, "--file", str(task_file), "setup"])
+
+if len(commands) > 1:
+    sys.exit("Multiple declared setup tasks; select one with gtr.hook.postCreate")
+if commands:
+    command = commands[0]
+    print(f"==> Repository setup: {shlex.join(command)}", file=sys.stderr, flush=True)
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=sys.stderr)
+    except FileNotFoundError:
+        sys.exit(f"Setup runner not found: {command[0]}")
+    sys.exit(result.returncode if result.returncode >= 0 else 1)
+PY
 }
 
 # ── new: dirty carryover + automatic setup ──────────────────────────────────
@@ -177,12 +248,13 @@ cmd_create() {
     return
   fi
 
-  local _ext_state _ext_has_dirty=0
+  local _ext_state _ext_has_dirty=0 _ext_source
+  _ext_source="$(git rev-parse --show-toplevel)"
   _ext_state="$(mktemp -d "${TMPDIR:-/tmp}/gtr-dirty.XXXXXX")"
   # shellcheck disable=SC2064  # expand now: upstream create exits on failure
   trap "rm -rf -- '$_ext_state'" EXIT
 
-  _gtr_ext_dirty_capture "$PWD" "$_ext_state" || exit 1
+  _gtr_ext_dirty_capture "$_ext_source" "$_ext_state" || exit 1
 
   if [ -s "$_ext_state/staged.patch" ] || [ -s "$_ext_state/unstaged.patch" ] || [ -s "$_ext_state/untracked.zlist" ]; then
     _ext_has_dirty=1
@@ -191,47 +263,32 @@ cmd_create() {
     _ext_pass[${#_ext_pass[@]}]="--from-current"
   fi
 
-  local _ext_before _ext_after _ext_path _ext_new_dir="" _ext_count=0
-  _ext_before="$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
-
   _gtr_upstream_cmd_create ${_ext_pass[@]+"${_ext_pass[@]}"}
+}
 
-  if [ "$_ext_has_dirty" -eq 0 ] && [ "$_ext_no_setup" -eq 1 ]; then
-    return 0
-  fi
-
-  _ext_after="$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')"
-  while IFS= read -r _ext_path; do
-    [ -n "$_ext_path" ] || continue
-    case $'\n'"$_ext_before"$'\n' in
-      *$'\n'"$_ext_path"$'\n'*) ;;
-      *)
-        _ext_new_dir="$_ext_path"
-        _ext_count=$((_ext_count + 1))
-        ;;
-    esac
-  done <<EOF
-$_ext_after
-EOF
-
-  if [ "$_ext_count" -ne 1 ]; then
-    log_error "Created worktree, but could not determine the new directory"
-    exit 1
-  fi
-
+# Called by the bundled create handler after copying and before success output
+# or editor/AI launch. cmd_create's locals supply the carryover state.
+_gtr_ext_post_create() {
+  local dir="$1" skip_hooks="$2"
   if [ "$_ext_has_dirty" -eq 1 ]; then
-    if ! _gtr_ext_dirty_apply "$_ext_new_dir" "$_ext_state"; then
-      log_error "Created worktree, but dirty change carryover failed: $_ext_new_dir"
-      exit 1
+    if ! _gtr_ext_dirty_apply "$dir" "$_ext_state"; then
+      log_error "Created worktree, but dirty change carryover failed: $dir"
+      return 1
     fi
-    log_info "Carried dirty changes into $_ext_new_dir"
+    log_info "Carried dirty changes into $dir"
   fi
 
   if [ "$_ext_no_setup" -eq 0 ]; then
-    if ! _gtr_ext_setup_in_dir "$_ext_new_dir" setup --from "$PWD"; then
-      log_error "Created worktree, but setup failed: $_ext_new_dir"
-      exit 1
+    _gtr_ext_setup_in_dir "$dir" repair --from "$_ext_source" >&2 || return $?
+  fi
+  if [ "$skip_hooks" -eq 0 ]; then
+    hook_status=$(cd "$dir" && _hooks_phase_status postCreate)
+    if [ "$hook_status" != "none" ] || [ "$_ext_no_setup" -eq 0 ]; then
+      (cd "$dir" && _gtr_ext_repo_setup) >&2 || return $?
     fi
+  fi
+  if [ "$_ext_no_setup" -eq 0 ]; then
+    _gtr_ext_setup_in_dir "$dir" verify --from "$_ext_source" >&2 || return $?
   fi
 }
 
@@ -438,7 +495,7 @@ if (( $+functions[___FUNC___completion] )); then
         'break:Detach the current worktree from main shared state'
         'repair:Repair the current worktree environment'
         'verify:Verify the current worktree environment'
-        'setup:Repair and verify the current worktree environment'
+        'setup:Repair, run repository setup, and verify the worktree'
         'update:Update worktree-cli to the latest release'
       )
       _describe 'worktree-cli helpers' _gtr_helper_commands
@@ -475,8 +532,9 @@ FORK EXTENSIONS (ain3sh/worktree-cli):
   new additions:
          Dirty staged, unstaged, and untracked changes are carried from the
          invoking worktree into the new one (--from-current is added
-         automatically when needed), then worktree-setup repair + verify run.
-         --no-setup: skip the automatic repair + verify step
+         automatically when needed), then repair, repository setup, and verify.
+         --no-setup: skip repair, auto-detected setup, and verify
+         --no-hooks: skip repository commands, keeping repair + verify
 
   rm additions:
          The local branch is deleted along with the worktree by default;
@@ -488,7 +546,7 @@ FORK EXTENSIONS (ain3sh/worktree-cli):
   verify [--from WORKTREE]
                Verify the current worktree against the same source contract
   setup [--from WORKTREE]
-               Run source-aware repair, then verify, for the current worktree
+               Repair, run repository setup, then verify the current worktree
   update [--check|--force]
                Update worktree-cli from the latest GitHub release
 
@@ -505,12 +563,17 @@ _help_new() {
   cat <<'EOF'
 
 Fork additions:
-  --no-setup          Skip the automatic worktree-setup repair + verify step
+  --no-setup          Skip repair, auto-detected setup, and verify
 
 Default behavior:
   Dirty staged, unstaged, and untracked changes are carried over from the
   invoking worktree, and --from-current is added automatically when carrying
-  dirty changes. worktree-setup scripts run through:
+  dirty changes. After dependency repair, explicit postCreate hooks override
+  auto-detected root setup tasks (package.json, Makefile, or justfile).
+  --no-hooks skips repository commands but keeps dependency repair + verify.
+  No dependency install command is added. Setup tasks must be safe for shared
+  dependencies; override tasks that install or patch dependencies with hooks.
+  worktree-setup scripts run through:
   uv run --no-project python <script>
 EOF
 }
@@ -549,12 +612,13 @@ EOF
 
 _help_setup() {
   cat <<'EOF'
-worktree-cli setup - Repair, then verify, the current worktree environment
+worktree-cli setup - Repair, run repository setup, then verify the worktree
 
 Usage: worktree-cli setup [--from WORKTREE]
 
-Runs the worktree-setup skill's repair.py, then verify.py, in the current
-directory. --from is passed to both operations.
+Runs repair.py, then explicit postCreate hooks or the declared root setup task,
+then verify.py. --from is passed to repair and verify. Setup tasks must be safe
+for shared dependencies: never install or patch shared dependencies.
 EOF
 }
 
@@ -589,7 +653,9 @@ main() {
         log_error "Usage: worktree-cli $cmd"
         exit 1
       fi
-      _gtr_ext_setup_in_dir "$PWD" "$cmd" "$@"
+      local worktree_root
+      worktree_root="$(git rev-parse --show-toplevel)" || return $?
+      _gtr_ext_setup_in_dir "$worktree_root" "$cmd" "$@"
       ;;
     update)
       shift

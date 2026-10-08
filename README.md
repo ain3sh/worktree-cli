@@ -73,9 +73,9 @@ On top of upstream, this build layers in (see `extensions/standalone-extras.sh`)
 
 | Extension | Description |
 |-----------|-------------|
-| `new` | Carries dirty staged/unstaged/untracked changes from the invoking worktree into the new one (auto `--from-current`), then repairs + verifies from the invoking worktree (`--no-setup` to skip) |
+| `new` | Carries dirty changes (auto `--from-current`), repairs linked dependencies, runs repository setup, then verifies before opening editor/AI (`--no-setup` to skip automatic setup) |
 | `go <pr-number>` | Resolves an open PR to the worktree for its head branch via `gh` (also powers `gwk cd <pr-number>`) |
-| `repair` / `verify` / `setup` | Run the worktree-setup scripts in the current worktree; `--from <worktree>` selects a registered source by path, directory name, or branch |
+| `repair` / `verify` / `setup` | Repair or verify linked dependencies; `setup` also runs repository setup between them. `--from <worktree>` selects a registered source by path, directory name, or branch |
 | `break` | Detach dependencies and artifacts shared with any registered sibling worktree |
 | `update [--check\|--force]` | Self-update from this repo's GitHub releases (checksum-verified, atomic install into `~/.local/bin`) |
 | `init zsh` | Appends completion extras for the commands and flags above |
@@ -127,8 +127,44 @@ worktree-cli config set gtr.editor.default vscode
 worktree-cli config set gtr.ai.default aider --global
 worktree-cli config add gtr.copy.include ".env"
 worktree-cli config add gtr.copy.include ".env.local"
-worktree-cli config add gtr.hook.postCreate "npm install"
+worktree-cli config add gtr.hook.postCreate "npm run generate --workspace=apps/cli"
 ```
+
+### Automatic repository setup
+
+`new` runs **dirty carryover → dependency repair → repository setup → verify**
+before reporting success or opening an editor/AI. `setup` reruns the same setup
+and verification on an existing worktree, without repeating carryover.
+
+Explicit `gtr.hook.postCreate` commands override automatic discovery. Shared
+`.gtrconfig` hooks (`[hooks] postCreate = ...`) retain the existing `worktree-cli
+trust` requirement; untrusted hooks are skipped, not replaced by guessed setup.
+
+Without hooks, a single declared **root** setup task runs:
+
+- `package.json`'s `scripts.setup`: `<packageManager> run setup` using npm, pnpm,
+  Yarn, or Bun. The `packageManager` field takes precedence over lockfiles; without
+  either, npm is used. Conflicting lockfiles require an explicit choice.
+- A literal `setup:` target in `GNUmakefile`, `makefile`, or `Makefile`: `make setup`.
+- A literal argument-free `setup:` recipe in `justfile`, `.justfile`, or `Justfile`:
+  `just setup`.
+
+The root task owns workspace orchestration; packages are not scanned or run a
+second time. Multiple declared tasks require an explicit hook, rather than an
+arbitrary choice. Other languages/runners and imported or dynamic targets use
+the same hooks (for example `uv run scripts/generate.py`). No task means just
+repair + verify. Automatic setup uses the existing `uv` Python runtime.
+
+**No dependency installs are added.** Repair reuses hardlinks and symlinks.
+Repository setup commands must be safe for shared dependencies: do not install
+or patch them. The CLI cannot make arbitrary repository scripts safe. For
+Factory, root `npm run setup` applies dependency patches; use the generation-only
+override above to fetch CLI artifacts without patching shared dependencies.
+
+`new --no-setup` skips repair, auto-discovery, and verify, but still runs explicit
+hooks. `new --no-hooks` skips all repository commands while retaining repair +
+verify. Failure returns nonzero and leaves the worktree available for inspection
+and retry with `worktree-cli setup`.
 
 ## Alternative Installation
 

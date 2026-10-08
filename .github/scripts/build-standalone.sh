@@ -640,23 +640,7 @@ PY
 # EMBED FORK EXTENSIONS
 # ============================================================================
 
-EXTENSIONS_FILE="${REPO_ROOT}/extensions/standalone-extras.sh"
-if [ ! -f "$EXTENSIONS_FILE" ]; then
-  echo "Error: missing fork extensions: $EXTENSIONS_FILE" >&2
-  exit 1
-fi
-
-echo "" >> "$OUTPUT_FILE"
-echo "# ============================================================================" >> "$OUTPUT_FILE"
-echo "# FORK EXTENSIONS (extensions/standalone-extras.sh)" >> "$OUTPUT_FILE"
-echo "# ============================================================================" >> "$OUTPUT_FILE"
-echo "" >> "$OUTPUT_FILE"
-tail -n +2 "$EXTENSIONS_FILE" >> "$OUTPUT_FILE"
-
-# Add the main invocation at the very end
-echo '' >> "$OUTPUT_FILE"
-echo '# Run main' >> "$OUTPUT_FILE"
-echo 'main "$@"' >> "$OUTPUT_FILE"
+python3 "$SCRIPT_DIR/embed-extensions.py" "$OUTPUT_FILE"
 
 # Make executable
 chmod +x "$OUTPUT_FILE"

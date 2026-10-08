@@ -48,6 +48,8 @@ jobs:
 
       - name: Determine release metadata
         id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           EVENT_NAME="${{ github.event_name }}"
           INPUT_VERSION="${{ inputs.version }}"
@@ -70,7 +72,12 @@ jobs:
             VERSION="${VERSION#v}"
             RELEASE_REASON="tag-push"
           elif [ "$EVENT_NAME" = "schedule" ]; then
-            UPSTREAM_TAG=$(curl -fsSL https://api.github.com/repos/coderabbitai/git-worktree-runner/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'])")
+            UPSTREAM_RELEASE=$(curl -fsSL --retry 3 --retry-max-time 60 \
+              --connect-timeout 10 --max-time 20 \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/coderabbitai/git-worktree-runner/releases/latest)
+            UPSTREAM_TAG=$(printf '%s' "$UPSTREAM_RELEASE" | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'])")
             VERSION="${UPSTREAM_TAG#v}"
             RELEASE_REASON="upstream-release"
           else
@@ -119,6 +126,7 @@ jobs:
           ./worktree-cli help | head -20
           ./worktree-cli adapter
           ./git-gtr --version
+          python3 -B -m unittest discover -s tests -v
           echo "All tests passed!"
 
       - name: Upload artifact
