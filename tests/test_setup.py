@@ -25,9 +25,11 @@ class SetupJourney(unittest.TestCase):
         home = self.base / "home"
         scripts = home / ".agents/skills/worktree-setup/scripts"
         scripts.mkdir(parents=True)
+        global_config = home / ".gitconfig"
+        global_config.touch(mode=0o600)
         self.env = {
             **os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(global_config),
             "PATH": f"{self.bin}:{os.environ['PATH']}", "TEST_EVENTS": str(self.events),
         }
         subprocess.run(["git", "clone", "--quiet", "--shared", str(ROOT), str(self.repo)],
@@ -103,6 +105,19 @@ sys.exit(subprocess.run(["bash", "-ec", command]).returncode)
                 self.assertEqual([line.split("\t")[0] for line in result.stdout.splitlines()],
                                  ["path", "branch", "hook_status"])
                 self.assertEqual(self.trace()[-4:], ["repair", f"{manager}:run setup", "setup", "verify"])
+
+    def test_porcelain_reports_dispatched_hook_and_disabled_hook(self):
+        self.package(script="exit 99")
+        self.git("config", "gtr.hook.postCreate", 'echo hook >> "$TEST_EVENTS"')
+        result = self.new("--porcelain")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("hook_status\tran", result.stdout.splitlines())
+        self.assertEqual(self.trace(), ["repair", "hook", "verify"])
+        result = self.cli("new", "without-hooks", "--from-current", "--no-fetch",
+                          "--no-hooks", "--porcelain")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("hook_status\tdisabled", result.stdout.splitlines())
+        self.assertEqual(self.trace(), ["repair", "hook", "verify", "repair", "verify"])
 
     def test_lockfile_selection_and_ambiguity(self):
         (self.repo / "package.json").write_text(json.dumps({"scripts": {"setup": SETUP}}))
