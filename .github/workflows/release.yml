@@ -114,7 +114,15 @@ jobs:
           echo "Reason: $RELEASE_REASON"
 
       - name: Build standalone executable
+        env:
+          UPSTREAM_TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          # Scheduled releases must build the tag they advertise, not the
+          # current upstream default branch (which may be ahead of the tag).
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            git -C /tmp/gtr-source fetch --depth 1 origin "refs/tags/$UPSTREAM_TAG"
+            git -C /tmp/gtr-source checkout --detach FETCH_HEAD
+          fi
           chmod +x .github/scripts/build-standalone.sh
           .github/scripts/build-standalone.sh --source-dir /tmp/gtr-source --output ./worktree-cli --shim-output ./git-gtr --version "${{ steps.meta.outputs.version }}"
 

@@ -103,6 +103,7 @@ _gtr_ext_setup_in_dir() {
       (cd "$dir" && _gtr_ext_setup_script "$mode" "$@")
       ;;
     setup)
+      local hook_status
       (cd "$dir" && _gtr_ext_setup_script repair "$@") || return $?
       (cd "$dir" && _gtr_ext_repo_setup) || return $?
       (cd "$dir" && _gtr_ext_setup_script verify "$@")
@@ -113,16 +114,27 @@ _gtr_ext_setup_in_dir() {
 # Repository hooks override discovery, including untrusted hooks: never run a
 # guessed command in place of a deliberately configured one.
 _gtr_ext_repo_setup() {
-  local status
-  status=$(_hooks_phase_status postCreate)
-  if [ "$status" != "none" ]; then
-    run_hooks postCreate \
-      REPO_ROOT="$(discover_repo_root)" \
-      WORKTREE_PATH="$PWD" \
-      BRANCH="$(get_current_branch)"
-    return
+  local dir="${1:-$PWD}" allow_auto="${2:-1}"
+  local repo_root branch
+  repo_root=$(cd "$dir" && discover_repo_root) || return $?
+  branch=$(cd "$dir" && get_current_branch) || return $?
+  if declare -F _hooks_phase_status >/dev/null; then
+    hook_status=$(cd "$dir" && _hooks_phase_status postCreate) || return $?
+    if [ "$hook_status" != "none" ]; then
+      run_hooks_in postCreate "$dir" REPO_ROOT="$repo_root" WORKTREE_PATH="$dir" BRANCH="$branch"
+      return
+    fi
+  else
+    # New upstream resolves and executes trusted hooks in one pass and
+    # reports the result through this dynamically scoped variable.
+    local _gtr_hook_status="none"
+    run_hooks_in postCreate "$dir" REPO_ROOT="$repo_root" WORKTREE_PATH="$dir" BRANCH="$branch" || return $?
+    hook_status="$_gtr_hook_status"
+    [ "$hook_status" = "none" ] || return 0
   fi
-  _gtr_ext_auto_setup
+  if [ "$allow_auto" -eq 1 ]; then
+    (cd "$dir" && _gtr_ext_auto_setup)
+  fi
 }
 
 # Only invoke declared root setup tasks. The repository owns orchestration of
@@ -282,10 +294,9 @@ _gtr_ext_post_create() {
     _gtr_ext_setup_in_dir "$dir" repair --from "$_ext_source" >&2 || return $?
   fi
   if [ "$skip_hooks" -eq 0 ]; then
-    hook_status=$(cd "$dir" && _hooks_phase_status postCreate)
-    if [ "$hook_status" != "none" ] || [ "$_ext_no_setup" -eq 0 ]; then
-      (cd "$dir" && _gtr_ext_repo_setup) >&2 || return $?
-    fi
+    local allow_auto=1
+    [ "$_ext_no_setup" -eq 0 ] || allow_auto=0
+    _gtr_ext_repo_setup "$dir" "$allow_auto" >&2 || return $?
   fi
   if [ "$_ext_no_setup" -eq 0 ]; then
     _gtr_ext_setup_in_dir "$dir" verify --from "$_ext_source" >&2 || return $?

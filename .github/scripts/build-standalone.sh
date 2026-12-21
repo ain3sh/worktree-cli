@@ -209,7 +209,7 @@ echo "# EMBEDDED LIBRARIES" >> "$OUTPUT_FILE"
 echo "# ============================================================================" >> "$OUTPUT_FILE"
 echo "" >> "$OUTPUT_FILE"
 
-for lib in ui args config platform core copy hooks provider adapters launch; do
+for lib in ui args config config_safety platform core copy trust_history hooks provider adapters launch; do
   [ -f "${SOURCE_DIR}/lib/${lib}.sh" ] || continue
   echo "# --- lib/${lib}.sh ---" >> "$OUTPUT_FILE"
   # Strip shebang, then remove dead functions from vendored upstream libs.
@@ -230,6 +230,16 @@ i = 0
 
 while i < len(lines):
     line = lines[i]
+    if source_file.name == "hooks.sh" and line.rstrip() in {
+        '. "${BASH_SOURCE[0]%/*}/config_safety.sh"',
+        '. "${BASH_SOURCE[0]%/*}/trust_history.sh"',
+    }:
+        # These dependencies are already embedded above, in upstream order.
+        dependency = line.split("/")[-1].strip().rstrip('"')
+        if not source_file.with_name(dependency).is_file():
+            sys.exit(f"Missing upstream hook dependency: {dependency}")
+        i += 1
+        continue
     m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\(\)\s*\{$', line)
     if m and m.group(1) in DEAD:
         depth = line.count('{') - line.count('}')
